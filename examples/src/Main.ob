@@ -1,0 +1,41 @@
+MODULE Main;
+IMPORT MIME, Multipart := MIME.Multipart, Text, IO, Out := IO.Console;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Out.PrintLine(line) = IO.Ok)
+END Say;
+
+(* What a server does with an upload. *)
+PROCEDURE Receive(contentType: STRING; body: BYTES): INTEGER;
+VAR form: Multipart.Reader; part: Multipart.Part; value, safe: STRING; status: INTEGER;
+BEGIN
+  status := Multipart.Open(form, contentType, body);
+  IF status = MIME.Ok THEN status := Multipart.Next(form, part) END;
+  WHILE status = MIME.Ok DO
+    IF Multipart.IsFile(part) THEN
+      (* The name is "" if none is certain, and SafeFileName refuses that too. *)
+      IF MIME.SafeFileName(Multipart.FileName(part), safe) # MIME.Ok THEN safe := "upload.bin" END;
+      Say("file " + safe + ", " + Text.FromInt(LEN(part.content)) + " bytes")
+    ELSIF Multipart.AsText(part, value) = MIME.Ok THEN
+      Say("field " + Multipart.Name(part) + " = " + value)
+    END;
+    status := Multipart.Next(form, part)
+  END
+RETURN status
+END Receive;
+
+PROCEDURE main(): INTEGER;
+VAR form: Multipart.Writer; contentType: STRING; body: BYTES; status: INTEGER;
+BEGIN
+  (* What a client does to send one. *)
+  Multipart.StartForm(form);
+  status := Multipart.AddField(form, "title", "Low tide");
+  IF status = MIME.Ok THEN
+    status := Multipart.AddFile(form, "photo", "../beach.txt", "text/plain", Text.Encode("sand\r\n"))
+  END;
+  IF status = MIME.Ok THEN status := Multipart.Finish(form, contentType, body) END;
+  IF status = MIME.Ok THEN status := Receive(contentType, body) END;
+  IF status # MIME.Done THEN Say(MIME.Describe(status)) END
+RETURN ORD(status # MIME.Done)
+END main;
+END Main.

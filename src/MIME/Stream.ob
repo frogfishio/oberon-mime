@@ -1,0 +1,436 @@
+(** Reads a multipart body of any size through windows that the caller owns, without a heap. Open, then call Next until
+    Done or a failure.
+    A delimiter is a whole line: CR LF, two hyphens, the boundary, two more hyphens on the last one, spaces or tabs, CR LF.
+    Any other line is content, even one that begins like a delimiter. *)
+MODULE MIME.Stream;
+(* Bytes that might belong to a delimiter wait in `pending`. *)
+IMPORT Bytes, S := MIME.Status;
+
+CONST
+  (** The most characters in a boundary, from RFC 2046. *)
+  MaxBoundary* = 70; (* LIMITS.md#boundary *)
+  (** The most header bytes in one part, with its line ends and the blank line. Limits can only make it smaller. *)
+  MaxHeaderBytes* = 16384; (* LIMITS.md#header-bytes *)
+  (** The most blanks behind the boundary in a delimiter line. *)
+  MaxPadding* = 256; (* LIMITS.md#padding *)
+  (** The most headers in one part. *)
+  MaxHeaders* = 128; (* LIMITS.md#headers-in-a-part *)
+  (** An array of this length is always enough for CopyHeaders, which adds at most one byte to every four. *)
+  MaxHeaderCopy* = 20480; (* LIMITS.md#header-bytes *)
+
+  CR = 13; LF = 10; Tab = 9; Space = 32; Hyphen = 45; Colon = 58;
+
+  (* What the next input byte belongs to. A zeroed Reader is Closed. *)
+  Closed = 0; Preamble = 1; Headers = 2; Body = 3; Between = 4; Ended = 5; Failed = 6;
+
+  (* What one byte did to the delimiter being matched. *)
+  Held = 0; Mismatch = 1; Opens = 2; Closes = 3; Overlong = 4;
+
+  None = -1;
+
+TYPE
+  (** What a reader accepts: `parts` in one body, `headerBytes` in one part with line ends and the blank line, and
+      `totalBytes` in the whole body, with everything before and behind its parts. *)
+  Limits* = RECORD parts*, headerBytes*, totalBytes*: INTEGER END;
+
+  (** The state of one body. It takes about 17 KB, so do not keep more of them on the stack than you need. *)
+  Reader* = RECORD
+    limits: Limits;
+    state, status, errorAt, offset, parts: INTEGER;
+    finished: BOOLEAN;
+    event: INTEGER;                          (* one event waiting behind unread data, or None *)
+
+    delimiter: ARRAY 4 + MaxBoundary OF BYTE; (* CR LF - - boundary *)
+    size, matched, hyphens, padding: INTEGER;
+    lineEnd: BOOLEAN;                        (* CR seen after the boundary *)
+
+    pending: ARRAY 8 + MaxBoundary + MaxPadding OF BYTE;
+    held, sent: INTEGER;
+    flushing: BOOLEAN;
+
+    head: ARRAY MaxHeaderBytes OF BYTE;      (* this part's header block as it arrived *)
+    headUsed, headStart, lineStart, headers: INTEGER;
+    seen: SET
+  END;
+
+(** The limits that a new reader has: 1000 parts, 16384 bytes of headers in a part, and 1 GiB in all. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN
+  limits.parts := 1000; limits.headerBytes := MaxHeaderBytes; limits.totalBytes := 1073741824 (* LIMITS.md#defaults *)
+END Defaults;
+
+PROCEDURE BoundaryByte(b: INTEGER): BOOLEAN;
+RETURN (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122)
+    OR (b = 39) OR (b = 40) OR (b = 41) OR (b >= 43) & (b <= 47)
+    OR (b = 58) OR (b = 61) OR (b = 63) OR (b = 95) OR (b = Space)
+END BoundaryByte;
+
+(** RFC 2046, 5.1.1: 1 to 70 permitted characters, the last not a space. *)
+PROCEDURE ValidBoundary*(boundary: ARRAY OF BYTE; used: INTEGER): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (used >= 1) & (used <= MaxBoundary) & (used <= LEN(boundary));
+  IF ok THEN
+    i := 0;
+    WHILE (i < used) & BoundaryByte(boundary[i]) DO INC(i) END;
+    ok := (i = used) & (boundary[i - 1] # Space)
+  END
+RETURN ok
+END ValidBoundary;
+
+(* The line break before a delimiter belongs to it. One that is already behind us, at the
+   start of the body or after the blank line, counts as matched but is not pending. *)
+PROCEDURE StartLine(VAR r: Reader; matched: INTEGER);
+BEGIN
+  r.matched := matched; r.hyphens := 0; r.padding := 0; r.lineEnd := FALSE;
+  r.held := 0; r.sent := 0; r.flushing := FALSE
+END StartLine;
+
+(** Start on a new body whose boundary is boundary[0 .. used - 1]. On failure r is unchanged. *)
+PROCEDURE OpenPrefix*(VAR r: Reader; boundary: ARRAY OF BYTE; used: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  IF ~ValidBoundary(boundary, used) THEN status := S.BadBoundary
+  ELSE
+    Defaults(r.limits);
+    r.state := Preamble; r.status := S.Ok; r.errorAt := -1; r.offset := 0; r.parts := 0;
+    r.finished := FALSE; r.event := None;
+    r.headUsed := 0; r.headStart := 0; r.lineStart := 0; r.headers := 0; r.seen := {};
+    r.delimiter[0] := CR; r.delimiter[1] := LF;
+    r.delimiter[2] := Hyphen; r.delimiter[3] := Hyphen;
+    FOR i := 0 TO used - 1 DO r.delimiter[4 + i] := boundary[i] END;
+    r.size := 4 + used;
+    StartLine(r, 2);
+    status := S.Ok
+  END
+RETURN status
+END OpenPrefix;
+
+(** Start on a new body. The whole array is the boundary: Open(r, "AaB03x"::bytes). *)
+PROCEDURE Open*(VAR r: Reader; boundary: ARRAY OF BYTE): INTEGER;
+RETURN OpenPrefix(r, boundary, LEN(boundary))
+END Open;
+
+(** Replace the default limits. Call between Open and the first Next. *)
+PROCEDURE Limit*(VAR r: Reader; limits: Limits): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (r.state # Preamble) OR (r.offset # 0) THEN status := S.InvalidState
+  ELSIF (limits.parts < 0) OR (limits.totalBytes < 0)
+     OR (limits.headerBytes < 2) OR (limits.headerBytes > MaxHeaderBytes) THEN (* LIMITS.md#fixed-by-the-format *)
+    status := S.InvalidRange
+  ELSE r.limits := limits; status := S.Ok
+  END
+RETURN status
+END Limit;
+
+(** No input follows what Next is given from now on. *)
+PROCEDURE Finish*(VAR r: Reader);
+BEGIN r.finished := TRUE
+END Finish;
+
+(** Input bytes consumed so far. *)
+PROCEDURE Offset*(VAR r: Reader): INTEGER;
+RETURN r.offset
+END Offset;
+
+(** Offset in the whole body of the byte that stopped the reader, or -1. *)
+PROCEDURE ErrorAt*(VAR r: Reader): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF r.state = Closed THEN at := -1 ELSE at := r.errorAt END
+RETURN at
+END ErrorAt;
+
+(** Offset in the whole body of the current part's first header byte. *)
+PROCEDURE HeaderStart*(VAR r: Reader): INTEGER;
+RETURN r.headStart
+END HeaderStart;
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER);
+BEGIN r.state := Failed; r.status := status; r.errorAt := at
+END Fail;
+
+PROCEDURE Hold(VAR r: Reader; b: BYTE);
+BEGIN r.pending[r.held] := b; INC(r.held)
+END Hold;
+
+(* Advance the match by one byte. On Mismatch the byte has not been used. *)
+PROCEDURE Match(VAR r: Reader; b: BYTE): INTEGER;
+VAR outcome: INTEGER;
+BEGIN
+  outcome := Held;
+  IF r.matched < r.size THEN
+    IF b = r.delimiter[r.matched] THEN INC(r.matched) ELSE outcome := Mismatch END
+  ELSIF r.lineEnd THEN
+    IF b # LF THEN outcome := Mismatch
+    ELSIF r.hyphens = 2 THEN outcome := Closes
+    ELSE outcome := Opens
+    END
+  ELSIF (b = Hyphen) & (r.hyphens < 2) & (r.padding = 0) THEN INC(r.hyphens) (* LIMITS.md#fixed-by-the-format *)
+  ELSIF r.hyphens = 1 THEN outcome := Mismatch
+  ELSIF b = CR THEN r.lineEnd := TRUE
+  ELSIF (b = Space) OR (b = Tab) THEN
+    IF r.padding = MaxPadding THEN outcome := Overlong ELSE INC(r.padding) END
+  ELSE outcome := Mismatch
+  END;
+  IF outcome = Held THEN Hold(r, b) END
+RETURN outcome
+END Match;
+
+PROCEDURE Close(VAR r: Reader);
+BEGIN
+  IF r.state = Body THEN r.event := S.PartEnd END;
+  r.state := Ended
+END Close;
+
+PROCEDURE BeginPart(VAR r: Reader);
+BEGIN
+  IF r.state = Body THEN r.event := S.PartEnd END;
+  IF r.parts = r.limits.parts THEN Fail(r, S.TooLarge, r.offset) ELSE r.state := Between END
+END BeginPart;
+
+(* Only now drop the previous part's headers, once its last event has been delivered. *)
+PROCEDURE BeginHeaders(VAR r: Reader);
+BEGIN
+  INC(r.parts); r.state := Headers;
+  r.headUsed := 0; r.lineStart := 0; r.headStart := r.offset; r.headers := 0; r.seen := {}
+END BeginHeaders;
+
+PROCEDURE Lower(b: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN
+  c := b; IF (c >= 65) & (c <= 90) THEN INC(c, 32) END
+RETURN c
+END Lower;
+
+(* RFC 5322 field name: printable ASCII other than the colon. *)
+PROCEDURE NameByte(b: INTEGER): BOOLEAN;
+RETURN (b > Space) & (b < 127) & (b # Colon)
+END NameByte;
+
+(* Is head[start, start + count) this name, ignoring ASCII case? *)
+PROCEDURE Named(VAR r: Reader; start, count: INTEGER; name: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := count = LEN(name); i := 0;
+  WHILE same & (i < count) DO same := Lower(r.head[start + i]) = Lower(name[i]); INC(i) END
+RETURN same
+END Named;
+
+(* Two copies of one of these would let two readers disagree about the part. *)
+PROCEDURE Once(VAR r: Reader; start, count, which: INTEGER; name: ARRAY OF BYTE);
+BEGIN
+  IF (r.state # Failed) & Named(r, start, count, name) THEN
+    IF which IN r.seen THEN Fail(r, S.Duplicate, r.headStart + start) ELSE INCL(r.seen, which) END
+  END
+END Once;
+
+(* Does this header line begin like a delimiter? Then the blank line is missing. *)
+PROCEDURE LooksLikeDelimiter(VAR r: Reader; start: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 2;
+  WHILE (i < r.size) & (start + i - 2 < r.headUsed) & (r.head[start + i - 2] = r.delimiter[i]) DO INC(i) END
+RETURN i = r.size
+END LooksLikeDelimiter;
+
+(* head[lineStart, headUsed) is one line with its CRLF. Its bytes are already checked. *)
+PROCEDURE CheckLine(VAR r: Reader);
+VAR start, i: INTEGER;
+BEGIN
+  start := r.lineStart; i := start;
+  IF (r.head[start] = Space) OR (r.head[start] = Tab) THEN
+    IF start = 0 THEN Fail(r, S.Syntax, r.headStart) END
+  ELSE
+    WHILE NameByte(r.head[i]) DO INC(i) END;
+    IF LooksLikeDelimiter(r, start) THEN Fail(r, S.Syntax, r.headStart + start)
+    ELSIF (i = start) OR (r.head[i] # Colon) THEN Fail(r, S.Syntax, r.headStart + i)
+    ELSIF r.headers = MaxHeaders THEN Fail(r, S.TooLarge, r.headStart + start)
+    ELSE
+      INC(r.headers);
+      Once(r, start, i - start, 0, "content-type"::bytes);
+      Once(r, start, i - start, 1, "content-disposition"::bytes);
+      Once(r, start, i - start, 2, "content-transfer-encoding"::bytes)
+    END
+  END;
+  r.lineStart := r.headUsed
+END CheckLine;
+
+PROCEDURE HeaderByte(VAR r: Reader; b: BYTE; at: INTEGER);
+VAR afterCR: BOOLEAN;
+BEGIN
+  afterCR := (r.headUsed > r.lineStart) & (r.head[r.headUsed - 1] = CR);
+  IF r.headUsed = r.limits.headerBytes THEN Fail(r, S.TooLarge, at)
+  ELSIF afterCR & (b # LF) THEN Fail(r, S.Syntax, at - 1)
+  ELSIF ~afterCR & (b = LF) OR (b < Space) & (b # Tab) & (b # CR) & (b # LF) OR (b = 127) THEN
+    Fail(r, S.Syntax, at)
+  ELSE
+    r.head[r.headUsed] := b; INC(r.headUsed);
+    IF b = LF THEN
+      IF r.headUsed - r.lineStart = 2 THEN
+        DEC(r.headUsed, 2);
+        r.state := Body; r.event := S.Part; StartLine(r, 2)
+      ELSE CheckLine(r)
+      END
+    END
+  END
+END HeaderByte;
+
+(* The input has ended. Only a closing delimiter may be what is pending. *)
+PROCEDURE EndOfInput(VAR r: Reader);
+BEGIN
+  IF (r.state # Headers) & (r.matched = r.size) & (r.hyphens = 2) & ~r.lineEnd THEN Close(r)
+  ELSE Fail(r, S.Truncated, r.offset)
+  END
+END EndOfInput;
+
+(** Return the next event. Bytes are taken from the front of `input`, a range of src, which
+   shrinks as they are used. For Data, dst[0 .. count - 1] is content; otherwise count is 0.
+   NeedInput: call again with more, or call Finish first when there is no more.
+   Done and every failure repeat until Open. InvalidRange and InvalidState change nothing. *)
+PROCEDURE Next*(VAR r: Reader; src: ARRAY OF BYTE; VAR input: Bytes.Range;
+                VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR event, outcome, used, at: INTEGER; b: BYTE;
+BEGIN
+  event := None; used := 0;
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count) THEN event := S.InvalidRange
+  ELSIF r.state = Closed THEN event := S.InvalidState
+  ELSE
+    WHILE event = None DO
+      IF r.flushing THEN
+        IF used = LEN(dst) THEN event := S.Data
+        ELSE
+          dst[used] := r.pending[r.sent]; INC(used); INC(r.sent);
+          IF r.sent = r.held THEN StartLine(r, 0) END
+        END
+      ELSIF (r.event # None) OR (r.state = Ended) OR (r.state = Failed) THEN
+        IF used > 0 THEN event := S.Data
+        ELSIF r.event # None THEN event := r.event; r.event := None
+        ELSIF r.state = Ended THEN event := S.Done
+        ELSE event := r.status
+        END
+      ELSIF r.state = Between THEN BeginHeaders(r)
+      ELSIF input.count = 0 THEN
+        IF used > 0 THEN event := S.Data
+        ELSIF r.finished THEN EndOfInput(r)
+        ELSE event := S.NeedInput
+        END
+      ELSIF r.offset = r.limits.totalBytes THEN Fail(r, S.TooLarge, r.offset)
+      ELSE
+        b := src[input.start]; at := r.offset; outcome := Held;
+        IF r.state = Headers THEN HeaderByte(r, b, at)
+        ELSE outcome := Match(r, b)
+        END;
+        IF outcome = Overlong THEN Fail(r, S.TooLarge, at)
+        ELSIF (outcome = Mismatch) & (r.state = Body) & (r.held > 0) THEN r.flushing := TRUE; r.sent := 0
+        ELSIF (outcome = Mismatch) & (r.matched > 0) THEN StartLine(r, 0)
+        ELSIF (outcome = Mismatch) & (r.state = Body) & (used = LEN(dst)) THEN event := S.Data
+        ELSIF r.state # Failed THEN
+          IF (outcome = Mismatch) & (r.state = Body) THEN dst[used] := b; INC(used) END;
+          INC(input.start); DEC(input.count); INC(r.offset);
+          IF outcome = Opens THEN BeginPart(r) ELSIF outcome = Closes THEN Close(r) END
+        END
+      END
+    END;
+    count := used
+  END
+RETURN event
+END Next;
+
+(* Copy the header value in head[start, stop) without outer blanks or line breaks. A folded
+   value keeps the blanks that begin its next line. Without `write`, only count. *)
+PROCEDURE CopyValue(VAR r: Reader; start, stop: INTEGER; VAR dst: ARRAY OF BYTE;
+                    VAR used: INTEGER; write: BOOLEAN);
+VAR i, from, to: INTEGER; b: BYTE;
+BEGIN
+  from := start; to := stop;
+  WHILE (from < to) & (r.head[from] <= Space) DO INC(from) END;
+  WHILE (from < to) & (r.head[to - 1] <= Space) DO DEC(to) END;
+  FOR i := from TO to - 1 DO
+    b := r.head[i];
+    IF (b # CR) & (b # LF) THEN
+      IF write THEN dst[used] := b END;
+      INC(used)
+    END
+  END
+END CopyValue;
+
+(* Find the end of the header that starts at start, folded lines included. *)
+PROCEDURE HeaderEnd(VAR r: Reader; start: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := start + 1;
+  WHILE (i < r.headUsed) & ((r.head[i - 1] # LF) OR (r.head[i] = Space) OR (r.head[i] = Tab)) DO INC(i) END
+RETURN i
+END HeaderEnd;
+
+PROCEDURE NameEnd(VAR r: Reader; start: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := start; WHILE r.head[i] # Colon DO INC(i) END
+RETURN i
+END NameEnd;
+
+(* Headers can be read from the Part event until the call of Next that follows PartEnd. *)
+PROCEDURE Readable(VAR r: Reader): BOOLEAN;
+RETURN (r.parts > 0) & ((r.state = Body) OR (r.state = Between) OR (r.state = Ended))
+END Readable;
+
+(** Copy the first value with this name, unfolded and trimmed, into dst[0 .. count - 1].
+   Missing and NoSpace change nothing. *)
+PROCEDURE Header*(VAR r: Reader; name: ARRAY OF BYTE;
+                  VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR start, stop, colon, used, status: INTEGER;
+BEGIN
+  start := 0; status := S.Missing;
+  IF ~Readable(r) THEN status := S.InvalidState END;
+  WHILE (status = S.Missing) & (start < r.headUsed) DO
+    stop := HeaderEnd(r, start); colon := NameEnd(r, start);
+    IF Named(r, start, colon - start, name) THEN
+      used := 0; CopyValue(r, colon + 1, stop, dst, used, FALSE);
+      IF used > LEN(dst) THEN status := S.NoSpace
+      ELSE count := 0; CopyValue(r, colon + 1, stop, dst, count, TRUE); status := S.Ok
+      END
+    END;
+    start := stop
+  END
+RETURN status
+END Header;
+
+(** Copy every header as "Name: value" CRLF, each unfolded and trimmed. *)
+PROCEDURE CopyHeaders*(VAR r: Reader; VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR total, status: INTEGER;
+
+  PROCEDURE Walk(write: BOOLEAN; VAR used: INTEGER);
+  VAR start, stop, colon: INTEGER;
+
+    PROCEDURE Put(b: BYTE);
+    BEGIN
+      IF write THEN dst[used] := b END;
+      INC(used)
+    END Put;
+
+  BEGIN
+    start := 0; used := 0;
+    WHILE start < r.headUsed DO
+      stop := HeaderEnd(r, start); colon := NameEnd(r, start);
+      WHILE start <= colon DO Put(r.head[start]); INC(start) END;
+      Put(Space);
+      CopyValue(r, start, stop, dst, used, write);
+      Put(CR); Put(LF);
+      start := stop
+    END
+  END Walk;
+
+BEGIN
+  IF ~Readable(r) THEN status := S.InvalidState
+  ELSE
+    Walk(FALSE, total);
+    IF total > LEN(dst) THEN status := S.NoSpace
+    ELSE Walk(TRUE, count); status := S.Ok
+    END
+  END
+RETURN status
+END CopyHeaders;
+END MIME.Stream.

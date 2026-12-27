@@ -1,0 +1,172 @@
+MODULE Senders;
+(* What real and hostile programs send that is not quite right, and what this library writes for them. *)
+IMPORT MIME, H := MIME.Header, Multipart := MIME.Multipart, Text;
+
+VAR part: Multipart.Part;
+
+PROCEDURE B(s: STRING): BYTES;
+RETURN Text.Encode(s)
+END B;
+
+(* The only part of a mail with these headers. *)
+PROCEDURE Read(headers: STRING);
+VAR r: Multipart.Reader; other: Multipart.Part;
+BEGIN
+  ASSERT(Multipart.Open(r, "multipart/mixed; boundary=b", B("--b\r\n" + headers + "\r\nx\r\n--b--")) = MIME.Ok);
+  ASSERT(Multipart.Next(r, part) = MIME.Ok); ASSERT(Multipart.Next(r, other) = MIME.Done)
+END Read;
+
+(* A part with this disposition is a file, and has this certain name. *)
+PROCEDURE Named(disposition, name: STRING): BOOLEAN;
+BEGIN Read("Content-Disposition: " + disposition + "\r\n")
+RETURN Multipart.IsFile(part) & (Multipart.FileName(part) = name)
+END Named;
+
+PROCEDURE Typed(type, name: STRING): BOOLEAN;
+BEGIN Read("Content-Type: " + type + "\r\n")
+RETURN Multipart.IsFile(part) & (Multipart.FileName(part) = name)
+END Typed;
+
+(* And this one is none. *)
+PROCEDURE Shown(headers: STRING): BOOLEAN;
+BEGIN Read(headers)
+RETURN ~Multipart.IsFile(part) & (Multipart.FileName(part) = "")
+END Shown;
+
+PROCEDURE Files;
+VAR d: MIME.Disposition; none: Multipart.Part;
+BEGIN
+  ASSERT(Named("attachment; filename=a.txt", "a.txt")); ASSERT(Named("inline; filename=\"\"", "")); ASSERT(Named("attachment", ""));
+  (* Broken, but other programs show a name. *)
+  ASSERT(Named("attachment; filename=my file.exe", "")); ASSERT(Multipart.Disposition(part, d) = MIME.Syntax);
+  ASSERT(Named("inline; filename=my file.exe", "")); ASSERT(Named("inline; FileName=a.exe; filename=b.exe", ""));
+  ASSERT(Multipart.Disposition(part, d) = MIME.Duplicate);
+  ASSERT(Named("inline; filename=a.txt; filename*=utf-8''b%FF.exe", "")); ASSERT(Named("inline; filename=é.pdf", ""));
+  ASSERT(Named("inline; filename*1=a.exe", "")); ASSERT(Multipart.Disposition(part, d) = MIME.Syntax);
+  ASSERT(Named("inline; filename=a.txt; filename*1=b", "a.txt"));
+  ASSERT(Named("(x attachment", "")); ASSERT(Named("something; filename", "")); ASSERT(Named("something", ""));
+  (* Only in the type. *)
+  ASSERT(Typed("text/plain; name=a.txt", "a.txt")); ASSERT(Typed("text/plain; name*=utf-8''%C3%A9.txt", "é.txt"));
+  ASSERT(Typed("text/plain; name=my file.exe", "")); ASSERT(Typed("text/plain; name*1=a.exe", ""));
+  Read("Content-Disposition: attachment\r\nContent-Type: text/plain; name=a.txt\r\n"); ASSERT(Multipart.FileName(part) = "a.txt");
+  Read("Content-Disposition: inline; filename=b.txt\r\nContent-Type: text/plain; name=a.txt\r\n"); ASSERT(Multipart.FileName(part) = "b.txt");
+  Read("Content-Disposition: inline; filename=b b\r\nContent-Type: text/plain; name=a.txt\r\n"); ASSERT(Multipart.FileName(part) = "");
+  (* No file. *)
+  ASSERT(Shown("")); ASSERT(Shown("Content-Disposition: inline\r\n")); ASSERT(Shown("Content-Disposition: inline; a b\r\n"));
+  ASSERT(Shown("Content-Type: text/plain; charset=\"; name=a\"\r\n")); ASSERT(Shown("Content-Type: text/plain; charset=a b\r\n"));
+  ASSERT(~Multipart.IsFile(none) & (Multipart.FileName(none) = ""))
+END Files;
+
+(* A line end in the text is a line end in the mail. *)
+PROCEDURE Lines;
+VAR w: Multipart.Writer; r: Multipart.Reader; p: Multipart.Part; type, text: STRING; body: BYTES;
+BEGIN
+  ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+  ASSERT(Multipart.AddText(w, "a\n\nb\r\nc=\n") = MIME.Ok);
+  ASSERT(Multipart.AddText(w, "a\rb") = MIME.Syntax); ASSERT(Multipart.AddText(w, "a\r") = MIME.Syntax);
+  ASSERT(Multipart.AddText(w, "\n") = MIME.Ok); ASSERT(Multipart.AddText(w, "") = MIME.Ok);
+  ASSERT(Multipart.Finish(w, type, body) = MIME.Ok); ASSERT(Multipart.Open(r, type, body) = MIME.Ok);
+  ASSERT(Multipart.Next(r, p) = MIME.Ok); ASSERT(p.content = B("a\r\n\r\nb\r\nc=3D\r\n"));
+  ASSERT((Multipart.AsText(p, text) = MIME.Ok) & (text = "a\r\n\r\nb\r\nc=\r\n"));
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (p.content = B("\r\n"))); ASSERT((Multipart.Next(r, p) = MIME.Ok) & (LEN(p.content) = 0));
+  ASSERT(Multipart.Next(r, p) = MIME.Done);
+  (* A soft line break right before the delimiter. *)
+  Read("Content-Transfer-Encoding: quoted-printable\r\n"); part.content := B("text=");
+  ASSERT((Multipart.AsText(part, text) = MIME.Ok) & (text = "text"));
+  part.content := B("text= \t"); ASSERT((Multipart.AsText(part, text) = MIME.Ok) & (text = "text"));
+  part.content := B("text=A"); ASSERT(Multipart.AsText(part, text) = MIME.Truncated);
+  part.content := B("text=\r"); ASSERT(Multipart.AsText(part, text) = MIME.Truncated)
+END Lines;
+
+PROCEDURE Refused(name: STRING): BOOLEAN;
+VAR safe: STRING;
+RETURN MIME.SafeFileName(name, safe) = MIME.Unsafe
+END Refused;
+
+PROCEDURE Names;
+VAR safe: STRING;
+BEGIN
+  ASSERT(Refused("a\u{ad}b")); ASSERT(Refused("a\u{180e}b")); ASSERT(Refused("a\u{e0041}")); ASSERT(Refused("a\u{fff9}b")); ASSERT(Refused("a\u{3164}"));
+  ASSERT(Refused("a\u{a0}")); ASSERT(Refused("a\u{3000}")); ASSERT(Refused("\u{2003}a"));
+  ASSERT(Refused("-rf")); ASSERT(Refused("x/~root"));
+  ASSERT((MIME.SafeFileName("a-b~c \u{3000}d.txt", safe) = MIME.Ok) & (safe = "a-b~c \u{3000}d.txt"))
+END Names;
+
+(* Each refused character once, from the first to the last of every range, and all their neighbours. *)
+PROCEDURE Characters;
+CONST Ranges = "\u{0}\u{1f}\"\"**::<<>>??||\u{7f}\u{9f}\u{ad}\u{ad}\u{34f}\u{34f}\u{61c}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180e}\u{180e}\u{200b}\u{200f}\u{2028}\u{202e}\u{2060}\u{206f}\u{3164}\u{3164}\u{feff}\u{feff}\u{ffa0}\u{ffa0}\u{fff0}\u{fffb}\u{e0000}\u{e00ff}\u{e01f0}\u{e0fff}";
+VAR c, r: INTEGER; refused: BOOLEAN;
+BEGIN
+  c := 0;
+  WHILE c <= 0E1000H DO
+    refused := FALSE; FOR r := 0 TO LEN(Ranges) - 1 BY 2 DO refused := refused OR (c >= ORD(Ranges[r])) & (c <= ORD(Ranges[r + 1])) END;
+    ASSERT(Refused("a" + STR(CHR(c)) + "b") = refused);   (* every character *)
+    IF c = 3200H THEN c := 0FE00H ELSIF c = 0FFFFH THEN c := 0E0000H ELSE INC(c) END
+  END
+END Characters;
+
+(* Windows keeps COM and LPT with each digit, and with the three raised ones of Latin-1. *)
+PROCEDURE Devices;
+CONST Digits = "0123456789\u{b9}\u{b2}\u{b3}"; Others = "a\u{2070}\u{2074}";
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(Digits) - 1 DO ASSERT(Refused("COM" + STR(Digits[i]) + ".txt") & Refused("lpt" + STR(Digits[i]))) END;   (* every digit *)
+  FOR i := 0 TO LEN(Others) - 1 DO ASSERT(~Refused("com" + STR(Others[i])) & ~Refused("lpt" + STR(Others[i]))) END
+END Devices;
+
+(* Every control character of Unicode is refused wherever a text goes into a header. *)
+PROCEDURE Controls;
+VAR c: INTEGER; p: Multipart.Part; m: MIME.Media; d: MIME.Disposition; s: STRING; at: INTEGER; ok: BOOLEAN;
+BEGIN
+  ASSERT(MIME.ParseType("a/b", m, at) = MIME.Ok); d.kind := "inline";
+  FOR c := 0 TO 9000 DO
+    s := "a" + STR(CHR(c)) + "b"; ok := ~((c < 32) & (c # 9) OR (c >= 127) & (c < 160) OR (c = 2028H) OR (c = 2029H));
+    d.filename := s;
+    ASSERT((Multipart.SetHeader(p, "X", s) = MIME.Ok) = ok); ASSERT((MIME.SetParameter(m, "x", s) = MIME.Ok) = ok);
+    ASSERT((MIME.FormatDisposition(d, s) = MIME.Ok) = ok); ASSERT((H.Fold("X", "a" + STR(CHR(c)) + "b", s) = MIME.Ok) = ok)
+  END
+END Controls;
+
+(* What is written can be read with the default limits. *)
+PROCEDURE Limits;
+VAR w: Multipart.Writer; r: Multipart.Reader; p, q: Multipart.Part; limits: Multipart.Limits; type, long, value: STRING; body: BYTES; k: INTEGER;
+BEGIN
+  Multipart.Defaults(limits); ASSERT(Multipart.Start(w, "multipart/mixed; boundary=b") = MIME.Ok);
+  FOR k := 1 TO limits.parts DO ASSERT(Multipart.Add(w, p) = MIME.Ok) END;
+  ASSERT(Multipart.Add(w, p) = MIME.TooLarge); ASSERT(Multipart.AddText(w, "x") = MIME.TooLarge);
+  ASSERT(Multipart.Finish(w, type, body) = MIME.Ok); ASSERT(Multipart.Open(r, type, body) = MIME.Ok);
+  FOR k := 1 TO limits.parts DO ASSERT(Multipart.Next(r, p) = MIME.Ok) END; ASSERT(Multipart.Next(r, p) = MIME.Done);
+  (* The most bytes of headers: "A: ", the value, a line end and the blank line. *)
+  ASSERT(Text.Repeat("x", limits.headerBytes - 7, long)); ASSERT(Multipart.SetHeader(p, "A", long) = MIME.Ok);
+  ASSERT(Multipart.SetHeader(p, "A", long + "x") = MIME.TooLarge);
+  ASSERT(Multipart.Start(w, "multipart/mixed; boundary=b") = MIME.Ok); ASSERT(Multipart.Add(w, p) = MIME.Ok);
+  ASSERT(Multipart.Finish(w, type, body) = MIME.Ok); ASSERT(Multipart.Open(r, type, body) = MIME.Ok);
+  ASSERT((Multipart.Next(r, q) = MIME.Ok) & Multipart.Header(q, "a", value) & (value = long));
+  (* Read without a blank behind the colon, this one is a byte too long when it is written with one. *)
+  ASSERT(Multipart.Open(r, "multipart/mixed; boundary=b", B("--b\r\nA:" + long + "x\r\n\r\n\r\n--b--")) = MIME.Ok);
+  ASSERT(Multipart.Next(r, q) = MIME.Ok); ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+  ASSERT(Multipart.Add(w, q) = MIME.TooLarge);
+  (* A type longer than ParseType reads. *)
+  ASSERT(Text.Repeat("\\\"", 20000, long)); ASSERT(Multipart.Start(w, "a/b; c=\"" + long + "\"") = MIME.NotMultipart);
+  ASSERT(Multipart.Start(w, "multipart/mixed; c=\"" + long + "\"") = MIME.Ok); ASSERT(Multipart.AddText(w, "x") = MIME.Ok);
+  ASSERT(Multipart.Finish(w, type, body) = MIME.Ok);
+  ASSERT(Text.Repeat("\\\"", 32750, long)); ASSERT(Multipart.Start(w, "multipart/mixed;c=\"" + long + "\"") = MIME.Ok);
+  ASSERT(Multipart.AddText(w, "x") = MIME.Ok); type := "kept"; ASSERT((Multipart.Finish(w, type, body) = MIME.TooLarge) & (type = "kept"))
+END Limits;
+
+(* A boundary that should have quotes. *)
+PROCEDURE Boundaries;
+VAR r: Multipart.Reader; p: Multipart.Part; m: MIME.Media; v: STRING; at: INTEGER;
+BEGIN
+  ASSERT(Multipart.Open(r, "multipart/mixed; Boundary=----=_Part_1/2:3?; a=b", B("------=_Part_1/2:3?\r\n\r\nx\r\n------=_Part_1/2:3?--")) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (p.content = B("x"))); ASSERT(Multipart.Next(r, p) = MIME.Done);
+  ASSERT(MIME.ParseType("multipart/mixed; boundary==a (b)", m, at) = MIME.Ok); ASSERT(MIME.Parameter(m, "boundary", v) & (v = "=a"));
+  ASSERT(MIME.FormatType(m) = "multipart/mixed; boundary=\"=a\"");                                       (* never written so *)
+  ASSERT(MIME.ParseType("multipart/mixed; boundary=a b", m, at) = MIME.Syntax); ASSERT(MIME.ParseType("multipart/mixed; boundary=a,b", m, at) = MIME.Syntax);
+  ASSERT(MIME.ParseType("multipart/mixed; boundary=a\"b\"", m, at) = MIME.Syntax); ASSERT(MIME.ParseType("text/plain; a=b=c", m, at) = MIME.Syntax)
+END Boundaries;
+
+PROCEDURE Run*;
+BEGIN Files; Lines; Names; Characters; Devices; Controls; Limits; Boundaries
+END Run;
+END Senders.

@@ -1,0 +1,122 @@
+MODULE Model;
+(* A second reading of RFC 2046, 5.1: what a correct reader says about a body.
+   It shares nothing with the library, and works on the whole body by looking ahead. *)
+IMPORT C := Chars;
+
+CONST Done* = "1"; Syntax* = "13"; Truncated* = "18";       (* statuses of MIME, as text *)
+
+TYPE Reader* = RECORD body, delimiter: STRING; at: INTEGER; status: STRING END;
+
+(* A delimiter line starts here. stop is the place after it. *)
+PROCEDURE Line(body, delimiter: STRING; at: INTEGER; VAR stop: INTEGER; VAR last: BOOLEAN): BOOLEAN;
+VAR ok: BOOLEAN;
+
+  PROCEDURE Blanks(at: INTEGER): INTEGER;
+  BEGIN WHILE (C.At(body, at) = 32) OR (C.At(body, at) = 9) DO INC(at) END
+  RETURN at
+  END Blanks;
+
+BEGIN
+  ok := C.Is(body, at, delimiter); last := FALSE;
+  IF ok THEN
+    INC(at, LEN(delimiter));
+    IF C.Is(body, at, "--") THEN
+      stop := Blanks(at + 2);
+      IF C.Is(body, stop, "\r\n") THEN INC(stop, 2); last := TRUE ELSIF stop = LEN(body) THEN last := TRUE END
+    END;
+    IF ~last THEN stop := Blanks(at); ok := C.Is(body, stop, "\r\n"); INC(stop, 2) END
+  END
+RETURN ok
+END Line;
+
+(* The next delimiter line, from the start of a line on. Its line end before belongs to it. *)
+PROCEDURE Find(body, delimiter: STRING; at: INTEGER; VAR start, stop: INTEGER; VAR last: BOOLEAN): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  start := at; found := Line(body, delimiter, at, stop, last);
+  WHILE ~found & (start < LEN(body)) DO
+    found := C.Is(body, start, "\r\n") & Line(body, delimiter, start + 2, stop, last);
+    IF ~found THEN INC(start) END
+  END
+RETURN found
+END Find;
+
+(* RFC 5322 lets no control character but a tab into a header line. *)
+PROCEDURE Plain(code: INTEGER): BOOLEAN;
+BEGIN RETURN (code = 9) OR (code >= 32) & (code # 127)
+END Plain;
+
+(* The headers of a part, as name=value lines. *)
+PROCEDURE Headers(body, delimiter: STRING; VAR at: INTEGER; VAR said: STRING; VAR status: STRING);
+VAR stop, colon: INTEGER; line, name, value: STRING; more: BOOLEAN;
+
+  PROCEDURE Flush;
+  BEGIN IF LEN(name) > 0 THEN said := said + name + "=" + C.Strip(value) + "\n" END
+  END Flush;
+
+BEGIN
+  said := ""; status := ""; name := ""; value := ""; more := TRUE;
+  WHILE more DO
+    stop := at; WHILE Plain(C.At(body, stop)) DO INC(stop) END;
+    IF ~C.Is(body, stop, "\r\n") THEN
+      more := FALSE; status := Syntax;
+      IF (stop = LEN(body)) OR (C.At(body, stop) = 13) & (stop + 1 = LEN(body)) THEN status := Truncated END
+    ELSE
+      line := C.Part(body, at, stop); at := stop + 2;
+      IF line = "" THEN more := FALSE
+      ELSIF (line[0] = " ") OR (line[0] = 9X) THEN
+        IF name = "" THEN more := FALSE; status := Syntax ELSE value := value + line END
+      ELSE
+        Flush; colon := 0;
+        WHILE (C.At(line, colon) > 32) & (C.At(line, colon) < 127) & (C.At(line, colon) # 58) DO INC(colon) END;
+        IF (colon = 0) OR (C.At(line, colon) # 58) OR C.Is(line, 0, delimiter) THEN more := FALSE; status := Syntax
+        ELSE name := C.Part(line, 0, colon); value := C.Part(line, colon + 1, LEN(line))
+        END
+      END
+    END
+  END;
+  IF status = "" THEN
+    Flush;
+    (* The library returns headers as text, and 255 is never part of UTF-8. *)
+    IF C.Has(said, 255) THEN status := Syntax END
+  END
+END Headers;
+
+(* Begin a body. status is empty while there may be a part. *)
+PROCEDURE Open*(VAR r: Reader; boundary, body: STRING);
+VAR start, stop: INTEGER; last: BOOLEAN;
+BEGIN
+  r.body := body; r.delimiter := "--" + boundary; r.status := "";
+  IF ~Find(body, r.delimiter, 0, start, stop, last) THEN r.status := Truncated ELSIF last THEN r.status := Done END;
+  r.at := stop
+END Open;
+
+(* The next part, with its headers as name=value lines, or FALSE at the end. *)
+PROCEDURE Next*(VAR r: Reader; VAR head, content: STRING): BOOLEAN;
+VAR start, stop, from: INTEGER; last, found: BOOLEAN;
+BEGIN
+  found := FALSE;
+  IF r.status = "" THEN
+    from := r.at; Headers(r.body, r.delimiter, from, head, r.status);
+    IF r.status = "" THEN
+      IF ~Find(r.body, r.delimiter, from, start, stop, last) THEN r.status := Truncated
+      ELSE found := TRUE; content := C.Part(r.body, from, start); r.at := stop; IF last THEN r.status := Done END
+      END
+    END
+  END
+RETURN found
+END Next;
+
+PROCEDURE Status*(r: Reader): STRING;
+BEGIN RETURN r.status
+END Status;
+
+(* The whole body: [headers|content] for each part, then the status. *)
+PROCEDURE Read*(boundary, body: STRING): STRING;
+VAR r: Reader; said, head, content: STRING;
+BEGIN
+  said := ""; Open(r, boundary, body);
+  WHILE Next(r, head, content) DO said := said + "[" + head + "|" + content + "]" END
+RETURN said + r.status
+END Read;
+END Model.

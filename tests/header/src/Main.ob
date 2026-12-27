@@ -1,0 +1,216 @@
+MODULE Main;
+(* Encoded words and long headers: the examples of RFC 2047, broken and hostile words, and random texts there and back. *)
+IMPORT MIME, H := MIME.Header, Multipart := MIME.Multipart, Text, Random;
+
+CONST Bad = "\u{fffd}";
+
+VAR line: STRING;
+
+PROCEDURE Shows(value, text: STRING): BOOLEAN;
+RETURN H.Decode(value) = text
+END Shows;
+
+PROCEDURE Stays(value: STRING): BOOLEAN;
+RETURN H.Decode(value) = value
+END Stays;
+
+(* s n times. *)
+PROCEDURE Many(s: STRING; n: INTEGER): STRING;
+VAR t: STRING;
+BEGIN WHILE n > 0 DO t := t + s; DEC(n) END
+RETURN t
+END Many;
+
+PROCEDURE Base64(s: STRING): STRING;
+VAR data: BYTES; at: INTEGER;
+BEGIN
+  ASSERT((MIME.Encode("base64", Text.Encode(s), data) = MIME.Ok) & (Text.Decode(data, s, at) = 0))
+RETURN s
+END Base64;
+
+PROCEDURE Reading;
+BEGIN
+  ASSERT(Shows("", "") & Shows("Low tide", "Low tide") & Shows("  a  b ", "  a  b "));
+  (* RFC 2047, section 8. *)
+  ASSERT(Shows("=?US-ASCII?Q?Keith_Moore?= <moore@cs.utk.edu>", "Keith Moore <moore@cs.utk.edu>"));
+  ASSERT(Shows("=?ISO-8859-1?Q?Keld_J=F8rn_Simonsen?= <keld@dkuug.dk>", "Keld Jørn Simonsen <keld@dkuug.dk>"));
+  ASSERT(Shows("=?ISO-8859-1?Q?Andr=E9?= Pirard <PIRARD@vm1.ulg.ac.be>", "André Pirard <PIRARD@vm1.ulg.ac.be>"));
+  ASSERT(Shows("(=?ISO-8859-1?Q?a?=)", "(a)")); ASSERT(Shows("(=?ISO-8859-1?Q?a?= b)", "(a b)"));
+  ASSERT(Shows("(=?ISO-8859-1?Q?a?= =?ISO-8859-1?Q?b?=)", "(ab)"));
+  ASSERT(Shows("(=?ISO-8859-1?Q?a?=  =?ISO-8859-1?Q?b?=)", "(ab)"));
+  ASSERT(Shows("(=?ISO-8859-1?Q?a_b?=)", "(a b)")); ASSERT(Shows("(=?ISO-8859-1?Q?a?= =?ISO-8859-1?Q?_b?=)", "(a b)"));
+
+  (* Both encodings in any case, with a language, empty, and next to other text. *)
+  ASSERT(Shows("=?utf-8?B?R3LDvMOfZQ==?=", "Grüße") & Shows("=?UTF-8?b?8J+YgA==?=", "😀") & Shows("=?utf-8*de?q?Gr=c3=BC=c3=9fe?=", "Grüße"));
+  ASSERT(Shows("a =?utf-8?q??= b", "a  b") & Shows("a=?utf-8?q?b?=c", "abc") & Shows("\"=?utf-8?q?a=2Cb?=\"", "\"a,b\""));
+  ASSERT(Shows("=?windows-1252?q?=80_=93x=94?= =?cp1252?q?=9F?= =?latin1?q?=FF?=", "€ “x”Ÿÿ"));
+  ASSERT(Shows("=?ascii?q?a?= =?utf8?q?b?=", "ab") & Shows("=?utf-8?q?a?=\t=?iso-8859-1?q?=E9?= c", "aé c"));
+  (* A character cut in two, and a broken neighbour that does not spoil a good word. *)
+  ASSERT(Shows("x =?utf-8?q?a=C3?= =?utf-8?q?=A9?= y", "x aé y"));
+  ASSERT(Shows("x =?utf-8?q?a=C3?= =?utf-8?q?b?= y", "x =?utf-8?q?a=C3?= b y"));
+  ASSERT(Shows("=?utf-8?q?b?= =?utf-8?q?=A9?= =?utf-8?q?c?=", "b =?utf-8?q?=A9?= c"));
+  ASSERT(Shows("=?utf-8?q?a?= =?koi8-r?q?=C1?= =?utf-8?q?b?=", "a =?koi8-r?q?=C1?= b"));
+  (* Decoded once only. *)
+  ASSERT(Shows("=?utf-8?q?=3D=3Futf-8=3Fq=3Fa=3F=3D?=", "=?utf-8?q?a?="));
+  ASSERT(Shows("=?utf-8?q?=3D?==?utf-8?q?=3F?=utf-8?q?a?=", "=?utf-8?q?a?="));
+
+  (* Broken words, other character sets and bytes that are nothing in theirs. *)
+  ASSERT(Stays("=?") & Stays("=??q?a?=") & Stays("=?utf-8?q?a") & Stays("=?utf-8?q?a?") & Stays("=?utf-8?q?a b?="));
+  ASSERT(Stays("=?utf-8?x?a?=") & Stays("=?utf-8??a?=") & Stays("=?utf-8?qq?a?=") & Stays("=?utf-8?q?a?b?="));
+  ASSERT(Stays("=?utf-8?q?=C?=") & Stays("=?utf-8?q?=XY?=") & Stays("=?utf-8?q?=?=") & Stays("=?utf-8?q?=E9?=") & Stays("=?utf-8?q?é?="));
+  ASSERT(Stays("=?utf-8?b?YQ?=") & Stays("=?utf-8?b?Y!==?=") & Stays("=?windows-1252?q?=81?=") & Stays("=?koi8-r?q?=C1?="))
+END Reading;
+
+(* Whatever a stranger encodes, the result is one line. *)
+PROCEDURE Hostile;
+VAR s: STRING; i, c: INTEGER;
+BEGIN
+  ASSERT(Shows("=?utf-8?q?a=0D=0ABcc:_x=00?=", "a" + Bad + Bad + "Bcc: x" + Bad));
+  ASSERT(Shows("=?utf-8?b?YQ0KQg==?= c", "a" + Bad + Bad + "B c") & Shows("a\r\nBcc: b", "a" + Bad + Bad + "Bcc: b"));
+  ASSERT(Shows("=?utf-8?q?=C2=85=E2=80=A8=E2=80=A9=7F=1B[31m?=", Bad + Bad + Bad + Bad + Bad + "[31m"));
+  ASSERT(Shows("=?iso-8859-1?q?a=09b?=", "a\tb") & Shows("=?utf-8?q?=E2=80=AEcod.exe?=", "\u{202e}cod.exe"));
+  FOR i := 0 TO 159 DO
+    s := H.Decode("=?utf-8?b?" + Base64(STR(CHR(i))) + "?="); c := i;
+    IF (i < 32) & (i # 9) OR (i >= 127) THEN c := 0FFFDH END;
+    ASSERT(s = STR(CHR(c)))
+  END
+END Hostile;
+
+PROCEDURE Lines;
+BEGIN
+  ASSERT(H.Unfold("a\r\n b\r\n\tc\r\n") = "a b\tc"); ASSERT(H.Unfold("a\n b\n") = "a b"); ASSERT(H.Unfold("a\r\nB: c") = "a\r\nB: c");
+  ASSERT((H.Unfold("") = "") & (H.Unfold("\r\n") = "") & (H.Unfold("\n") = "") & (H.Unfold("a\r") = "a\r") & (H.Unfold("a\r\n\r\n b") = "a\r\n b"));
+
+  ASSERT((H.Line("Subject", "Low tide", line) = MIME.Ok) & (line = "Subject: Low tide\r\n"));
+  ASSERT((H.Line("Subject", "", line) = MIME.Ok) & (line = "Subject:\r\n"));
+  ASSERT((H.Line("Subject", "Grüße", line) = MIME.Ok) & (line = "Subject: =?UTF-8?B?R3LDvMOfZQ==?=\r\n"));
+  ASSERT((H.Line("Subject", " a", line) = MIME.Ok) & (line = "Subject: =?UTF-8?B?IGE=?=\r\n"));
+  ASSERT((H.Line("Subject", "=?utf-8?q?a?=", line) = MIME.Ok) & (H.Decode(H.Unfold(line)) = "Subject: =?utf-8?q?a?="));
+  (* 76 characters fit in a line, 77 do not. *)
+  ASSERT((H.Line("Subject", Many("abc ", 16) + "abc", line) = MIME.Ok) & (LEN(line) = 78));
+  ASSERT((H.Line("Subject", Many("abc ", 16) + "abcd", line) = MIME.Ok) & (line = "Subject: " + Many("abc ", 15) + "abc\r\n abcd\r\n"));
+  line := "before";
+  ASSERT((H.Line("Subject", "a\r\nBcc: b", line) = MIME.Syntax) & (H.Line("Subject", "a\0", line) = MIME.Syntax) & (H.Line("Subject", "a\u{85}", line) = MIME.Syntax));
+  ASSERT((H.Line("", "a", line) = MIME.Syntax) & (H.Line("a b", "a", line) = MIME.Syntax) & (H.Line("a:", "a", line) = MIME.Syntax) & (H.Line("é", "a", line) = MIME.Syntax));
+  ASSERT((H.Line(Many("n", 76), "a", line) = MIME.Syntax) & (H.Line("a", Many("n", MIME.MaxText + 1), line) = MIME.TooLarge));
+  ASSERT(line = "before");
+  ASSERT((H.Line(Many("n", 75), "ab", line) = MIME.Ok) & (line = Many("n", 75) + ":\r\n ab\r\n"));
+
+  (* Fold never encodes, and refuses only what no line can hold. *)
+  ASSERT((H.Fold("To", "  ann@example.org, bob@example.org ", line) = MIME.Ok) & (line = "To: ann@example.org, bob@example.org\r\n"));
+  ASSERT((H.Fold("To", "", line) = MIME.Ok) & (line = "To:\r\n") & (H.Fold("To", " \t ", line) = MIME.Ok) & (line = "To:\r\n"));
+  ASSERT((H.Fold("X", Many("a", 74), line) = MIME.Ok) & (line = "X:\r\n " + Many("a", 74) + "\r\n"));
+  ASSERT((H.Fold("X", "b " + Many("a", 997), line) = MIME.Ok) & (line = "X: b\r\n " + Many("a", 997) + "\r\n"));
+  ASSERT((H.Fold("X", Many("é", 498), line) = MIME.Ok) & (LEN(line) = 505));
+  line := "before";
+  ASSERT((H.Fold("X", Many("a", 998), line) = MIME.TooLarge) & (H.Fold("X", Many("é", 499), line) = MIME.TooLarge));
+  ASSERT((H.Fold("X", Many("a ", 32769), line) = MIME.TooLarge) & (H.Fold("X", "a\r\n b", line) = MIME.Syntax) & (H.Fold("X Y", "a", line) = MIME.Syntax));
+  ASSERT(line = "before")
+END Lines;
+
+PROCEDURE Names;
+BEGIN
+  ASSERT((H.Phrase("") = "") & (H.Phrase("Ann Lee") = "Ann Lee") & (H.Phrase("Lee, Ann") = "\"Lee, Ann\"") & (H.Phrase("a  b") = "\"a  b\""));
+  ASSERT((H.Phrase("a\"b\\c") = "\"a\\\"b\\\\c\"") & (H.Phrase("J. Doe") = "\"J. Doe\"") & (H.Phrase("Jörn") = "=?UTF-8?B?SsO2cm4=?="));
+  ASSERT((H.Phrase("a\r\nBcc: b") = "=?UTF-8?B?YQ0KQmNjOiBi?=") & (H.Phrase("=?utf-8?q?a?=") = "=?UTF-8?B?PT91dGYtOD9xP2E/PQ==?="));
+  ASSERT((H.Fold("From", H.Phrase("Jörn Ü") + " <j@example.org>", line) = MIME.Ok) & (line = "From: =?UTF-8?B?SsO2cm4gw5w=?= <j@example.org>\r\n"))
+END Names;
+
+(* What the other modules do with the same character sets. *)
+PROCEDURE Others;
+VAR p: Multipart.Part; s: STRING; m: MIME.Media; at, n: INTEGER;
+BEGIN
+  ASSERT(MIME.Decode("quoted-printable", Text.Encode("caf=E9 =80"), p.content, at) = MIME.Ok);
+  ASSERT((Multipart.SetHeader(p, "Content-Type", "text/plain; charset=ISO-8859-1") = MIME.Ok) & (Multipart.AsText(p, s) = MIME.Ok) & (s = "café €"));
+  ASSERT((Multipart.SetHeader(p, "Content-Type", "text/plain; charset=utf-8") = MIME.Ok) & (Multipart.AsText(p, s) = MIME.Syntax) & (s = "café €"));
+  ASSERT((MIME.ParseType("a/b; x*=windows-1252''%80%E9; y*=windows-1252''%81", m, at) = MIME.Ok) & (MIME.ExtendedParameter(m, "x", s) = MIME.Ok) & (s = "€é"));
+  ASSERT((MIME.ExtendedParameter(m, "y", s) = MIME.Syntax) & (s = "€é"));
+  (* Longer than the window that the conversion uses, with each number of bytes for a character at its end. *)
+  FOR n := 4090 TO 4100 DO
+    ASSERT(MIME.Decode("quoted-printable", Text.Encode(Many("a", n) + "=80=E9=80b"), p.content, at) = MIME.Ok);
+    ASSERT((Multipart.SetHeader(p, "Content-Type", "text/plain; charset=latin1") = MIME.Ok) & (Multipart.AsText(p, s) = MIME.Ok) & (s = Many("a", n) + "€é€b"))
+  END
+END Others;
+
+(* The plain texts of a mail, also from the mails inside it, down to ten levels. *)
+PROCEDURE Texts(contentType: STRING; body: BYTES; depth: INTEGER; VAR all: STRING): INTEGER;
+VAR r: Multipart.Reader; part: Multipart.Part; media: MIME.Media; text: STRING; status: INTEGER;
+BEGIN
+  IF depth = 10 THEN status := MIME.TooLarge ELSE status := Multipart.Open(r, contentType, body) END;
+  IF status = MIME.Ok THEN status := Multipart.Next(r, part) END;
+  WHILE status = MIME.Ok DO
+    IF Multipart.ContentType(part, media) # MIME.Ok THEN              (* unreadable: leave the part out *)
+    ELSIF MIME.Is(media, "multipart/*") THEN status := Texts(MIME.FormatType(media), part.content, depth + 1, all)
+    ELSIF MIME.Is(media, "text/plain") & ~Multipart.IsFile(part) THEN
+      IF Multipart.AsText(part, text) = MIME.Ok THEN all := all + text END
+    END;
+    IF (status = MIME.Ok) OR (status = MIME.Done) THEN status := Multipart.Next(r, part) END
+  END
+RETURN status
+END Texts;
+
+(* The example of the README. *)
+PROCEDURE Nested;
+VAR w: Multipart.Writer; p, blank: Multipart.Part; type, all: STRING; body: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 1 TO 11 DO
+    p := blank; ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+    IF i > 1 THEN p.content := body; ASSERT((Multipart.SetHeader(p, "Content-Type", type) = MIME.Ok) & (Multipart.Add(w, p) = MIME.Ok)) END;
+    ASSERT((Multipart.AddText(w, STR(CHR(96 + i))) = MIME.Ok) & (Multipart.AddAttachment(w, "n.txt", "text/plain", Text.Encode("no")) = MIME.Ok));
+    ASSERT(Multipart.Finish(w, type, body) = MIME.Ok); all := "";
+    IF i <= 10 THEN ASSERT(Texts(type, body, 0, all) = MIME.Done); ASSERT(LEN(all) = i); ASSERT(all[i - 1] = CHR(96 + i))
+    ELSE ASSERT(Texts(type, body, 0, all) = MIME.TooLarge) END
+  END
+END Nested;
+
+(* Every line is short, and the text comes back. *)
+PROCEDURE Round(seed, count: INTEGER);
+VAR r: Random.State; i, k, start: INTEGER; text, name, value: STRING;
+
+  PROCEDURE Below(n: INTEGER): INTEGER;
+  RETURN (Random.Next(r) DIV 1024) MOD n
+  END Below;
+
+  PROCEDURE Any(): STRING;
+  CONST Letters = "aB7 =?_\"\\,<é€😀\t.\u{202e}ÿ";
+  VAR s: STRING; k, kind: INTEGER;
+  BEGIN
+    kind := Below(3);
+    FOR k := 1 TO Below(200) DO
+      IF kind = 0 THEN s := s + STR(CHR(97 + Below(26))); IF Below(6) = 0 THEN s := s + " " END
+      ELSE s := s + STR(Letters[Below(LEN(Letters))]) END
+    END
+  RETURN s
+  END Any;
+
+BEGIN
+  Random.Seed(r, seed);
+  FOR i := 1 TO count DO
+    text := Any(); name := Many("N", 1 + Below(75));
+    ASSERT(H.Line(name, text, line) = MIME.Ok);
+    start := 0;
+    FOR k := 0 TO LEN(line) - 1 DO
+      ASSERT(ORD(line[k]) < 127);
+      IF line[k] = "\n" THEN
+        ASSERT((k - start <= 77) & (line[k - 1] = "\r") & ((start = 0) OR (line[start] = " ") & (k - start > 2)));
+        (* Each word can be read without its neighbours. *)
+        ASSERT(Text.Substr(line, start, k - start, value) & ~Text.Contains(H.Decode(value), "UTF"));
+        start := k + 1
+      END
+    END;
+    ASSERT(start = LEN(line));
+    IF text = "" THEN ASSERT(H.Unfold(line) = name + ":") ELSE ASSERT(H.Decode(H.Unfold(line)) = name + ": " + text) END;
+    ASSERT((H.Fold(name, text, line) = MIME.Ok) & (Text.Trim(H.Unfold(line)) = Text.Trim(name + ": " + Text.Trim(text))));
+    IF ~Text.Contains(H.Phrase(text), "\"") THEN ASSERT(H.Decode(H.Phrase(text)) = text) END;
+    (* No text at all makes a second line. *)
+    text := H.Decode(Many("=?utf-8?q?", Below(3)) + text + "?=");
+    ASSERT(~Text.Contains(text, "\r") & ~Text.Contains(text, "\n") & ~Text.Contains(text, "\0"))
+  END
+END Round;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Reading; Hostile; Lines; Names; Others; Nested; Round(20261228, 2000)
+RETURN 0
+END main;
+END Main.

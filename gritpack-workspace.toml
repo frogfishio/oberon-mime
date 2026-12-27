@@ -1,0 +1,49 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/core"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/generator"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/header"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/oracle"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/readback"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/write"
+adapter = "native"
+role = "tooling"

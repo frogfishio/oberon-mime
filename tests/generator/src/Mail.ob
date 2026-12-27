@@ -1,0 +1,96 @@
+MODULE Mail;
+(* What a mail program writes: quoted-printable, base64 and folded headers, in the ways that
+   common mail programs choose. It shares nothing with the library. *)
+IMPORT C := Chars, Text;
+
+PROCEDURE Hex(b: INTEGER): STRING;
+CONST Digits = "0123456789ABCDEF";
+BEGIN RETURN STR(Digits[b DIV 16]) + STR(Digits[b MOD 16])
+END Hex;
+
+(* RFC 2045, 6.7, with every CR and LF of the data escaped. Soft line breaks are CRLF. *)
+PROCEDURE QuotedPrintable*(data: STRING): STRING;
+VAR s: STRING; i, b, next, used: INTEGER;
+BEGIN
+  s := ""; used := 0;
+  FOR i := 0 TO LEN(data) - 1 DO
+    b := ORD(data[i]); next := C.At(data, i + 1);
+    IF (b > 126) OR (b = ORD("=")) OR (b < 32) & (b # 9)
+        OR (b = ORD(".")) & (used = 0) & ((next = -1) OR (next = 10) OR (next = 13) OR (next = 0))    (* it could end a mail *)
+        OR ((b = 9) OR (b = 32)) & (next = -1) THEN
+      IF used + 3 >= 76 THEN s := s + "=\r\n"; used := 0 END;
+      s := s + "=" + Hex(b); INC(used, 3)
+    ELSE
+      IF (next # -1) & (next # 10) & (used + 1 >= 76) THEN s := s + "=\r\n"; used := 0 END;
+      s := s + C.Of(b); INC(used)
+    END
+  END
+RETURN s
+END QuotedPrintable;
+
+(* RFC 4648, in lines of at most so many bytes, with a CRLF between them. *)
+PROCEDURE Base64*(data: STRING; perLine: INTEGER): STRING;
+CONST Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+VAR s: STRING; i, k, group: INTEGER;
+BEGIN
+  s := ""; i := 0;
+  WHILE i < LEN(data) DO
+    IF (i > 0) & (i MOD perLine = 0) THEN s := s + "\r\n" END;
+    group := 0; FOR k := 0 TO 2 DO group := group * 256; IF i + k < LEN(data) THEN INC(group, ORD(data[i + k])) END END;
+    FOR k := 0 TO 3 DO
+      IF i + k <= LEN(data) THEN s := s + STR(Letters[ASR(group, 18 - 6 * k) MOD 64]) ELSE s := s + "=" END
+    END;
+    INC(i, 3)
+  END
+RETURN s
+END Base64;
+
+(* RFC 3986 percent form of the text's UTF-8. *)
+PROCEDURE Percent(text: STRING): STRING;
+VAR s: STRING; i, c: INTEGER;
+
+  PROCEDURE Tail(shift: INTEGER);
+  BEGIN s := s + "%" + Hex(80H + ASR(c, shift) MOD 64)
+  END Tail;
+
+BEGIN
+  s := "";
+  FOR i := 0 TO LEN(text) - 1 DO
+    c := ORD(text[i]);
+    IF (c >= 48) & (c <= 57) OR (c >= 65) & (c <= 90) OR (c >= 97) & (c <= 122) OR (c = 45) OR (c = 46) OR (c = 95) OR (c = 126) THEN
+      s := s + STR(CHR(c))
+    ELSIF c < 80H THEN s := s + "%" + Hex(c)
+    ELSIF c < 800H THEN s := s + "%" + Hex(0C0H + c DIV 64); Tail(0)
+    ELSIF c < 10000H THEN s := s + "%" + Hex(0E0H + c DIV 4096); Tail(6); Tail(0)
+    ELSE s := s + "%" + Hex(0F0H + c DIV 262144); Tail(12); Tail(6); Tail(0)
+    END
+  END
+RETURN s
+END Percent;
+
+(* first; name=value, with the value quoted, or else in the pieces of RFC 2231 that keep the
+   header's lines within max. used is what the line holds in front of first. The lines are
+   joined again. No value holds a quote or a backslash. *)
+PROCEDURE Parameter*(first, name, value: STRING; used, max: INTEGER): STRING;
+VAR s, charset, piece, encoded: STRING; i, stop, section, room: INTEGER; ascii: BOOLEAN;
+BEGIN
+  ascii := TRUE; FOR i := 0 TO LEN(value) - 1 DO IF ORD(value[i]) > 127 THEN ascii := FALSE END END;
+  IF ascii THEN charset := "us-ascii"; piece := name + "=\"" + value + "\""
+  ELSE charset := "utf-8"; piece := name + "*=utf-8''" + Percent(value)
+  END;
+  s := first + ";";
+  IF (used + LEN(s) + LEN(piece) + 1 < max) OR (LEN(piece) + 2 <= max) THEN s := s + " " + piece
+  ELSE
+    section := 0; i := 0; charset := charset + "''";
+    WHILE i < LEN(value) DO
+      room := max - (LEN(name) + LEN(Text.FromInt(section)) + 3 + LEN(charset)) - 2;
+      stop := i + room; IF stop > LEN(value) THEN stop := LEN(value) END;
+      encoded := Percent(C.Part(value, i, stop));
+      WHILE LEN(encoded) > room DO DEC(stop); encoded := Percent(C.Part(value, i, stop)) END;
+      s := s + " " + name + "*" + Text.FromInt(section) + "*=" + charset + encoded;
+      charset := ""; INC(section); i := stop; IF i < LEN(value) THEN s := s + ";" END
+    END
+  END
+RETURN s
+END Parameter;
+END Mail.

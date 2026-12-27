@@ -1,0 +1,10 @@
+/.observer/
+/observer.*
+/observations/
+/bar.json
+/.gritpack/
+/packages/
+/gritpack.lock
+/tests/readback/src/Chars.ob
+/tests/readback/src/Model.ob
+/tests/readback/src/Twister.ob

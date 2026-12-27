@@ -1,0 +1,97 @@
+MODULE Main;
+(* Give what the library writes to another reader: Decoder and the Model of the generator, which
+   share nothing with the library. 600 random bodies, whose content is full of near delimiters. *)
+IMPORT C := Chars, D := Decoder, Model, T := Twister, MIME, Multipart := MIME.Multipart, Text;
+
+CONST Bodies = 600; MaxParts = 8;
+
+TYPE Sent = RECORD name, filename, content: STRING; file: BOOLEAN END;   (* content as bytes *)
+
+VAR rnd: T.State;
+
+PROCEDURE Words(limit: INTEGER): STRING;
+CONST Letters = "aB7 \"\\;=%'\u{e9}\u{20ac}\u{1f600}./,";
+VAR s: STRING; i, count: INTEGER;
+BEGIN
+  s := ""; count := T.Range(rnd, 0, limit);
+  FOR i := 1 TO count DO s := s + STR(Letters[T.Range(rnd, 0, LEN(Letters))]) END
+RETURN s
+END Words;
+
+PROCEDURE Data(): STRING;
+VAR s: STRING; i, count: INTEGER;
+BEGIN
+  s := ""; count := T.Range(rnd, 0, 60);
+  FOR i := 1 TO count DO
+    CASE T.Range(rnd, 0, 13) OF
+      0: s := s + "\r\n" | 1: s := s + "\r" | 2: s := s + "\n" | 3: s := s + "--" | 4: s := s + "--oberon-mime-"
+    | 5: s := s + "--oberon-mime-0" | 6: s := s + "\0" | 7: s := s + "\u{ff}" | 8: s := s + "x" | 9: s := s + " " | 10: s := s + "\t"
+    | 11: s := s + "=" | 12: s := s + "\r\n--b"
+    END
+  END
+RETURN s
+END Data;
+
+PROCEDURE Bytes(s: STRING): BYTES;
+VAR one: ARRAY 1 OF BYTE; data: BYTES; i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO one[0] := ORD(s[i]); data := data + BYTES(one) END
+RETURN data
+END Bytes;
+
+(* The only parameters of a header: name=value, or none left. *)
+PROCEDURE Expect(VAR rest: STRING; name, value: STRING);
+VAR n, v: STRING;
+BEGIN D.Parameter(rest, n, v); ASSERT(n = name); ASSERT(v = value)
+END Expect;
+
+PROCEDURE Check(form: BOOLEAN; sent: Sent; head, content: STRING);
+VAR rest: STRING;
+BEGIN
+  IF form THEN
+    ASSERT(Text.RemovePrefix(D.Header(head, "Content-Disposition"), "form-data", rest));
+    Expect(rest, "name", D.UTF8(sent.name)); IF sent.file THEN Expect(rest, "filename", D.UTF8(sent.filename)) END;
+    ASSERT(rest = ""); ASSERT(content = sent.content)
+  ELSIF sent.file THEN
+    ASSERT(Text.RemovePrefix(D.Header(head, "Content-Disposition"), "attachment", rest));
+    Expect(rest, "filename", D.UTF8(sent.filename)); ASSERT(rest = "");
+    ASSERT(D.Header(head, "Content-Transfer-Encoding") = "base64"); ASSERT(D.Base64(content) = sent.content)
+  ELSE
+    ASSERT(Text.RemovePrefix(D.Header(head, "Content-Type"), "text/plain", rest));
+    Expect(rest, "charset", "utf-8"); ASSERT(rest = "");
+    ASSERT(D.Header(head, "Content-Transfer-Encoding") = "quoted-printable"); ASSERT(D.QuotedPrintable(content) = sent.content)
+  END
+END Check;
+
+PROCEDURE Body(form: BOOLEAN);
+VAR w: Multipart.Writer; sent: ARRAY MaxParts OF Sent; r: Model.Reader; i, pairs, count: INTEGER;
+    type, name, filename, content, head, rest, boundary, param: STRING; body: BYTES;
+BEGIN
+  IF form THEN Multipart.StartForm(w) ELSE ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok) END;
+  pairs := T.Range(rnd, 1, 5); count := 0;
+  FOR i := 1 TO pairs DO
+    name := Words(20); filename := Words(20); content := Data();
+    sent[count].file := TRUE; sent[count].name := name; sent[count].filename := filename; sent[count].content := content;
+    sent[count + 1].file := FALSE; sent[count + 1].name := name;
+    IF form THEN
+      ASSERT(Multipart.AddFile(w, name, filename, "", Bytes(content)) = MIME.Ok);
+      ASSERT(Multipart.AddField(w, name, filename) = MIME.Ok); sent[count + 1].content := D.UTF8(filename)
+    ELSE
+      ASSERT(Multipart.AddAttachment(w, filename, "", Bytes(content)) = MIME.Ok);
+      ASSERT(Multipart.AddText(w, name + "\r\n" + filename) = MIME.Ok); sent[count + 1].content := D.UTF8(name + "\r\n" + filename)
+    END;
+    INC(count, 2)
+  END;
+  ASSERT(Multipart.Finish(w, type, body) = MIME.Ok);
+  IF form THEN ASSERT(Text.RemovePrefix(type, "multipart/form-data", rest)) ELSE ASSERT(Text.RemovePrefix(type, "multipart/mixed", rest)) END;
+  D.Parameter(rest, param, boundary); ASSERT((param = "boundary") & (rest = "") & (LEN(boundary) > 0) & (LEN(boundary) <= 70));
+  Model.Open(r, boundary, D.Raw(body));
+  FOR i := 0 TO count - 1 DO ASSERT(Model.Next(r, head, content)); Check(form, sent[i], head, content) END;
+  ASSERT(~Model.Next(r, head, content)); ASSERT(Model.Status(r) = Model.Done)
+END Body;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN T.Seed(rnd, 7578); FOR i := 1 TO Bodies DO Body(ODD(i)) END
+RETURN 0
+END main;
+END Main.

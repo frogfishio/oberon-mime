@@ -1,0 +1,288 @@
+(** Base64 and quoted-printable (RFC 2045, section 6) through windows that the caller owns, without a heap: OpenDecoder or
+    OpenEncoder, then Next until Done or a failure. For whole values take MIME.Decode and MIME.Encode. *)
+MODULE MIME.Transfer;
+IMPORT Bytes, E := Encoding, B := Encoding.Base64, S := MIME.Status;
+
+CONST
+  (** An encoding that changes nothing. *)
+  Identity* = 0;
+  (** Four characters for three bytes. For any data. *)
+  Base64* = 1;
+  (** For text that is mostly ASCII and stays readable. Other bytes become `=` and two digits. *)
+  QuotedPrintable* = 2;
+  (** The longest line that an encoder writes, without CR LF. *)
+  MaxLine* = 76; (* LIMITS.md#encoded-lines *)
+  (** The longest run of blanks that a quoted-printable decoder holds back, until it knows whether the line ends there. *)
+  MaxBlanks* = 1000; (* LIMITS.md#held-blanks *)
+
+  CR = 13; LF = 10; Tab = 9; Space = 32; Equals = 61; (* LIMITS.md#fixed-by-the-format *)
+
+  Closed = 0; Decoding = 1; Encoding = 2; Ended = 3; Failed = 4;
+
+  (* Where a quoted-printable decoder is. *)
+  Plain = 0; AfterCR = 1; Escape = 2; SecondDigit = 3; SoftBreak = 4; SoftCR = 5;
+
+TYPE
+  (** The state of one conversion. *)
+  Codec* = RECORD
+    state, kind, status, errorAt, offset: INTEGER;
+    finished: BOOLEAN;
+    out: ARRAY MaxBlanks + 40 OF BYTE;  (* produced, not yet delivered *)
+    made, sent: INTEGER;
+    group: ARRAY 4 OF BYTE;             (* Base64 digits or bytes of one group *) (* LIMITS.md#fixed-by-the-format *)
+    origin: ARRAY 4 OF INTEGER;         (* where each digit came from *) (* LIMITS.md#fixed-by-the-format *)
+    grouped, column: INTEGER;
+    padded: BOOLEAN;
+    blanks: ARRAY MaxBlanks OF BYTE;    (* blanks that a line end would remove *)
+    held: INTEGER;
+    mode, high, mark: INTEGER;
+    afterCR: BOOLEAN
+  END;
+
+PROCEDURE Open(VAR c: Codec; state, kind: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (kind < Identity) OR (kind > QuotedPrintable) THEN status := S.Unsupported
+  ELSE
+    c.state := state; c.kind := kind; c.status := S.Ok; c.errorAt := -1; c.offset := 0;
+    c.finished := FALSE; c.made := 0; c.sent := 0;
+    c.grouped := 0; c.column := 0; c.padded := FALSE; c.held := 0;
+    c.mode := Plain; c.high := 0; c.mark := 0; c.afterCR := FALSE;
+    status := S.Ok
+  END
+RETURN status
+END Open;
+
+(** Begin to undo an encoding: Identity, Base64 or QuotedPrintable. Unsupported: any other number. *)
+PROCEDURE OpenDecoder*(VAR c: Codec; kind: INTEGER): INTEGER;
+RETURN Open(c, Decoding, kind)
+END OpenDecoder;
+
+(** Begin to apply an encoding: Identity, Base64 or QuotedPrintable. Unsupported: any other number. *)
+PROCEDURE OpenEncoder*(VAR c: Codec; kind: INTEGER): INTEGER;
+RETURN Open(c, Encoding, kind)
+END OpenEncoder;
+
+(** No input follows what Next is given from now on. *)
+PROCEDURE Finish*(VAR c: Codec);
+BEGIN c.finished := TRUE
+END Finish;
+
+(** Offset in the whole input of the byte that stopped the codec, or -1. *)
+PROCEDURE ErrorAt*(VAR c: Codec): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF c.state = Closed THEN at := -1 ELSE at := c.errorAt END
+RETURN at
+END ErrorAt;
+
+PROCEDURE Fail(VAR c: Codec; status, at: INTEGER);
+BEGIN c.state := Failed; c.status := status; c.errorAt := at
+END Fail;
+
+PROCEDURE Put(VAR c: Codec; b: BYTE);
+BEGIN c.out[c.made] := b; INC(c.made)
+END Put;
+
+PROCEDURE PutBreak(VAR c: Codec);
+BEGIN Put(c, CR); Put(c, LF); c.column := 0
+END PutBreak;
+
+(* Base64. Line breaks and blanks between digits are skipped. Anything else outside the
+   alphabet is refused, where RFC 2045 would let a decoder ignore it. *)
+
+PROCEDURE DecodeGroup(VAR c: Codec);
+VAR bytes: ARRAY 3 OF BYTE; part: Bytes.Range; n, at, i, status: INTEGER; (* LIMITS.md#fixed-by-the-format *)
+BEGIN
+  part.count := c.grouped;
+  status := B.Decode(c.group, part, bytes, n, at);
+  IF status = E.Ok THEN
+    FOR i := 0 TO n - 1 DO Put(c, bytes[i]) END;
+    c.padded := n < 3; c.grouped := 0 (* LIMITS.md#fixed-by-the-format *)
+  ELSIF status = E.Incomplete THEN Fail(c, S.Truncated, c.offset)
+  ELSE Fail(c, S.Syntax, c.origin[at])
+  END
+END DecodeGroup;
+
+PROCEDURE DecodeDigit(VAR c: Codec; b: BYTE);
+BEGIN
+  IF (b # CR) & (b # LF) & (b # Space) & (b # Tab) THEN
+    IF c.padded THEN Fail(c, S.Syntax, c.offset)
+    ELSE
+      c.group[c.grouped] := b; c.origin[c.grouped] := c.offset; INC(c.grouped);
+      IF c.grouped = 4 THEN DecodeGroup(c) END
+    END
+  END
+END DecodeDigit;
+
+PROCEDURE EncodeGroup(VAR c: Codec);
+VAR digits: ARRAY 4 OF BYTE; part: Bytes.Range; n, i, status: INTEGER; (* LIMITS.md#fixed-by-the-format *)
+BEGIN
+  part.count := c.grouped;
+  status := B.Encode(c.group, part, digits, n);
+  ASSERT((status = E.Ok) & (n = 4));
+  IF c.column = MaxLine THEN PutBreak(c) END;
+  FOR i := 0 TO 3 DO Put(c, digits[i]) END; (* LIMITS.md#fixed-by-the-format *)
+  INC(c.column, 4); c.grouped := 0
+END EncodeGroup;
+
+(* Quoted-printable. *)
+
+PROCEDURE HexValue(b: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (b >= 48) & (b <= 57) THEN n := b - 48
+  ELSIF (b >= 65) & (b <= 70) THEN n := b - 55
+  ELSIF (b >= 97) & (b <= 102) THEN n := b - 87
+  ELSE n := -1
+  END
+RETURN n
+END HexValue;
+
+PROCEDURE HexDigit(n: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN
+  IF n < 10 THEN b := 48 + n ELSE b := 55 + n END
+RETURN b
+END HexDigit;
+
+PROCEDURE KeepBlanks(VAR c: Codec);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO c.held - 1 DO Put(c, c.blanks[i]) END;
+  c.held := 0
+END KeepBlanks;
+
+(* RFC 2045, 6.7. Blanks at the end of a line were added in transit and are dropped. *)
+PROCEDURE DecodeQuoted(VAR c: Codec; b: BYTE);
+VAR n: INTEGER;
+BEGIN
+  IF c.mode = AfterCR THEN
+    IF b = LF THEN c.held := 0; Put(c, CR); Put(c, LF); c.mode := Plain
+    ELSE Fail(c, S.Syntax, c.offset - 1)
+    END
+  ELSIF c.mode = Escape THEN
+    n := HexValue(b);
+    IF n >= 0 THEN c.high := n; c.mode := SecondDigit
+    ELSIF (b = Space) OR (b = Tab) THEN c.mode := SoftBreak
+    ELSIF b = CR THEN c.mode := SoftCR
+    ELSIF b = LF THEN c.mode := Plain
+    ELSE Fail(c, S.Syntax, c.mark)
+    END
+  ELSIF c.mode = SecondDigit THEN
+    n := HexValue(b);
+    IF n >= 0 THEN Put(c, c.high * 16 + n); c.mode := Plain ELSE Fail(c, S.Syntax, c.mark) END
+  ELSIF c.mode = SoftBreak THEN
+    IF b = CR THEN c.mode := SoftCR
+    ELSIF b = LF THEN c.mode := Plain
+    ELSIF (b # Space) & (b # Tab) THEN Fail(c, S.Syntax, c.mark)
+    END
+  ELSIF c.mode = SoftCR THEN
+    IF b = LF THEN c.mode := Plain ELSE Fail(c, S.Syntax, c.offset - 1) END
+  ELSIF (b = Space) OR (b = Tab) THEN
+    IF c.held = MaxBlanks THEN Fail(c, S.TooLarge, c.offset)
+    ELSE c.blanks[c.held] := b; INC(c.held)
+    END
+  ELSIF b = CR THEN c.mode := AfterCR
+  ELSIF b = LF THEN c.held := 0; Put(c, LF)
+  ELSIF (b < Space) OR (b > 126) THEN Fail(c, S.Syntax, c.offset) (* LIMITS.md#fixed-by-the-format *)
+  ELSE
+    KeepBlanks(c);
+    IF b = Equals THEN c.mode := Escape; c.mark := c.offset ELSE Put(c, b) END
+  END
+END DecodeQuoted;
+
+PROCEDURE PutQuoted(VAR c: Codec; b: BYTE; escape: BOOLEAN);
+VAR width: INTEGER;
+BEGIN
+  width := 1; IF escape THEN width := 3 END;
+  IF c.column + width >= MaxLine THEN Put(c, Equals); PutBreak(c) END;
+  IF escape THEN Put(c, Equals); Put(c, HexDigit(b DIV 16)); Put(c, HexDigit(b MOD 16))
+  ELSE Put(c, b)
+  END;
+  INC(c.column, width)
+END PutQuoted;
+
+(* A blank is literal unless its line ends right after it. *)
+PROCEDURE PutBlank(VAR c: Codec; escape: BOOLEAN);
+BEGIN
+  IF c.held > 0 THEN c.held := 0; PutQuoted(c, c.blanks[0], escape) END
+END PutBlank;
+
+(* CRLF stays a line break. A CR or LF on its own is data and is written as an escape. *)
+PROCEDURE EncodeQuoted(VAR c: Codec; b: BYTE);
+BEGIN
+  IF c.afterCR & (b = LF) THEN c.afterCR := FALSE; PutBlank(c, TRUE); PutBreak(c)
+  ELSE
+    IF c.afterCR THEN c.afterCR := FALSE; PutBlank(c, FALSE); PutQuoted(c, CR, TRUE) END;
+    IF b = CR THEN c.afterCR := TRUE
+    ELSE
+      PutBlank(c, FALSE);
+      IF (b = Space) OR (b = Tab) THEN c.blanks[0] := b; c.held := 1
+      ELSE PutQuoted(c, b, (b < Space) OR (b > 126) OR (b = Equals)) (* LIMITS.md#fixed-by-the-format *)
+      END
+    END
+  END
+END EncodeQuoted;
+
+PROCEDURE Take(VAR c: Codec; b: BYTE);
+BEGIN
+  IF c.kind = Identity THEN Put(c, b)
+  ELSIF c.state = Decoding THEN
+    IF c.kind = Base64 THEN DecodeDigit(c, b) ELSE DecodeQuoted(c, b) END
+  ELSIF c.kind = Base64 THEN
+    c.group[c.grouped] := b; INC(c.grouped);
+    IF c.grouped = 3 THEN EncodeGroup(c) END
+  ELSE EncodeQuoted(c, b)
+  END
+END Take;
+
+(* A soft line break may be the last thing: its line end then belongs to the delimiter behind the part. *)
+PROCEDURE EndOfInput(VAR c: Codec);
+BEGIN
+  IF c.state = Decoding THEN
+    IF c.grouped > 0 THEN DecodeGroup(c)
+    ELSIF (c.mode # Plain) & (c.mode # Escape) & (c.mode # SoftBreak) THEN Fail(c, S.Truncated, c.offset)
+    END
+  ELSE
+    IF c.grouped > 0 THEN EncodeGroup(c) END;
+    IF c.afterCR THEN PutBlank(c, FALSE); PutQuoted(c, CR, TRUE) ELSE PutBlank(c, TRUE) END
+  END;
+  IF c.state # Failed THEN c.state := Ended END
+END EndOfInput;
+
+(** Convert more input, taken from the front of `input`, a range of src that shrinks.
+   Data: dst[0 .. count - 1] is output. NeedInput: call again with more, or call Finish
+   first when there is no more. Done and failures repeat until the codec is opened again.
+   Output already delivered before a failure stays delivered. *)
+PROCEDURE Next*(VAR c: Codec; src: ARRAY OF BYTE; VAR input: Bytes.Range;
+                VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR event, used: INTEGER;
+BEGIN
+  event := -1; used := 0;
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count) THEN event := S.InvalidRange
+  ELSIF c.state = Closed THEN event := S.InvalidState
+  ELSE
+    WHILE event < 0 DO
+      IF c.sent < c.made THEN
+        IF used = LEN(dst) THEN event := S.Data
+        ELSE dst[used] := c.out[c.sent]; INC(used); INC(c.sent)
+        END
+      ELSE
+        c.sent := 0; c.made := 0;
+        IF (c.state # Failed) & (c.state # Ended) & (input.count > 0) THEN
+          Take(c, src[input.start]);
+          IF c.state # Failed THEN INC(input.start); DEC(input.count); INC(c.offset) END
+        ELSIF used > 0 THEN event := S.Data
+        ELSIF c.state = Ended THEN event := S.Done
+        ELSIF c.state = Failed THEN event := c.status
+        ELSIF c.finished THEN EndOfInput(c)
+        ELSE event := S.NeedInput
+        END
+      END
+    END;
+    count := used
+  END
+RETURN event
+END Next;
+END MIME.Transfer.

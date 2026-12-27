@@ -1,0 +1,667 @@
+(** Whole multipart bodies as values: read a body part by part, or put parts together. For form uploads and mail.
+    Reading runs on MIME.Stream, so both agree. A part that is itself multipart is an ordinary part with a content type
+    of its own: open another Reader on it, and count how deep you go. *)
+MODULE MIME.Multipart;
+IMPORT Bytes, Managed := Bytes.Managed, Text, U := Text.UTF8, MIME, Stream := MIME.Stream, Charset := MIME.Charset;
+
+CONST
+  Window = 4096; (* LIMITS.md#windows *)
+  CRLF = "\r\n";
+  Stem = "oberon-mime-";   (* what a derived boundary begins with *)
+
+  Closed = 0; Reading = 1; Failed = 2;
+  Form = 1; Other = 2;
+
+TYPE
+  (** `parts` in one body, `headerBytes` in one part, and `totalBytes` in the whole body. The same as in MIME.Stream. *)
+  Limits* = Stream.Limits;
+
+  (** One part: its headers, and in `content` its bytes exactly as they stand in the body. AsText and Decode undo the
+      transfer encoding. A plain value. *)
+  Part* = RECORD
+    content*: BYTES;
+    headers: STRING;                 (* "Name: value" CRLF for each, unfolded *)
+    places: ARRAY Stream.MaxHeaders OF UINT32; count: INTEGER;   (* where each header begins, see Refresh *)
+    disposition: MIME.Disposition;   (* always what the headers say *)
+    dispositionStatus: INTEGER;      (* Ok, or why there is no disposition *)
+    known, digest: BOOLEAN
+  END;
+
+  (** Reads one body, from Open to the last Next. A plain value, there is nothing to close. *)
+  Reader* = RECORD
+    stream: Stream.Reader;
+    limits: Limits;
+    body: BYTES;
+    state, status, errorAt: INTEGER;
+    started, form, digest: BOOLEAN
+  END;
+
+  (** Collects parts, from Start or StartForm to Finish. A plain value, there is nothing to close. *)
+  Writer* = RECORD
+    kind: INTEGER;                   (* 0 until Start *)
+    media: MIME.Media;
+    parts: BYTES;                    (* for each part an 8-byte length, headers, blank line, content *)
+    count: INTEGER
+  END;
+
+(* ---- Values ---- *)
+
+PROCEDURE Append(VAR result: BYTES; window: ARRAY OF BYTE; count: INTEGER);
+VAR more: BYTES;
+BEGIN
+  ASSERT(Managed.Freeze(window, count, more) = Managed.Ok);
+  result := result + more
+END Append;
+
+PROCEDURE AppendRange(VAR result: BYTES; data: BYTES; start, count: INTEGER);
+VAR window: ARRAY Window OF BYTE; part: Bytes.Range; left: INTEGER;
+BEGIN
+  part.start := start; left := count;
+  WHILE left > 0 DO
+    part.count := left; IF part.count > Window THEN part.count := Window END;
+    ASSERT(Managed.CopyFrom(data, part, window, 0));
+    Append(result, window, part.count);
+    INC(part.start, part.count); DEC(left, part.count)
+  END
+END AppendRange;
+
+PROCEDURE Slice(s: STRING; start, stop: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, start, stop - start, part))
+RETURN part
+END Slice;
+
+(* ---- Headers of a part ---- *)
+
+(* Split off the header that starts at i. FALSE at the end. *)
+PROCEDURE NextHeader(headers: STRING; VAR i: INTEGER; VAR name, value: STRING): BOOLEAN;
+VAR colon, stop: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := i < LEN(headers);
+  IF ok THEN
+    colon := Text.FindFrom(headers, ":", i); stop := Text.FindFrom(headers, CRLF, i);
+    ASSERT(Text.Substr(headers, i, colon - i, name));
+    ASSERT(Text.Substr(headers, colon + 2, stop - colon - 2, value));
+    i := stop + 2
+  END
+RETURN ok
+END NextHeader;
+
+(** How many headers the part has. It is kept with the part, so a loop may ask each time. *)
+PROCEDURE HeaderCount*(part: Part): INTEGER;
+RETURN part.count
+END HeaderCount;
+
+(** Headers in their original order, index from 0, names as written. FALSE: there is none with this index. *)
+PROCEDURE HeaderAt*(part: Part; index: INTEGER; VAR name, value: STRING): BOOLEAN;
+VAR i: INTEGER; n, v: STRING; ok: BOOLEAN;
+BEGIN
+  ok := (index >= 0) & (index < part.count);
+  IF ok THEN i := part.places[index]; ok := NextHeader(part.headers, i, n, v); name := n; value := v END
+RETURN ok
+END HeaderAt;
+
+(** The first header with this name, whatever its case. FALSE leaves value unchanged. *)
+PROCEDURE Header*(part: Part; name: STRING; VAR value: STRING): BOOLEAN;
+VAR i: INTEGER; n, v: STRING; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE ~found & NextHeader(part.headers, i, n, v) DO found := Text.EqualFoldASCII(n, name) END;
+  IF found THEN value := v END
+RETURN found
+END Header;
+
+(* What is kept beside the headers: where each begins, and the parsed disposition. Whoever sets part.headers calls this. *)
+PROCEDURE Refresh(VAR part: Part);
+VAR text: STRING; at, i: INTEGER; none: MIME.Disposition;
+BEGIN
+  part.count := 0; i := 0;
+  WHILE i < LEN(part.headers) DO part.places[part.count] := i; INC(part.count); i := Text.FindFrom(part.headers, CRLF, i) + 2 END;
+  part.disposition := none; part.known := TRUE;
+  IF Header(part, "Content-Disposition", text) THEN
+    part.dispositionStatus := MIME.ParseDisposition(text, part.disposition, at)
+  ELSE part.dispositionStatus := MIME.Missing
+  END
+END Refresh;
+
+(** What Content-Disposition says. Missing, Syntax, Duplicate, TooLarge and Unsupported
+   leave `disposition` unchanged. *)
+PROCEDURE Disposition*(part: Part; VAR disposition: MIME.Disposition): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~part.known THEN status := MIME.Missing ELSE status := part.dispositionStatus END;
+  IF status = MIME.Ok THEN disposition := part.disposition END
+RETURN status
+END Disposition;
+
+(** The form field name, or "" when there is none. *)
+PROCEDURE Name*(part: Part): STRING;
+RETURN part.disposition.name
+END Name;
+
+(** The media type in Content-Type, or the default of RFC 2046 when there is none. A failure is one of MIME.ParseType. The header is
+    read anew by each call, so keep the answer. *)
+PROCEDURE ContentType*(part: Part; VAR media: MIME.Media): INTEGER;
+VAR text: STRING; at: INTEGER;
+BEGIN
+  IF ~Header(part, "Content-Type", text) THEN
+    IF part.digest THEN text := "message/rfc822" ELSE text := "text/plain; charset=us-ascii" END
+  END
+RETURN MIME.ParseType(text, media, at)
+END ContentType;
+
+(** The file name exactly as the sender wrote it, or "" if none is certain: there is none, or the header that should say it is broken. It is
+    the one of Content-Disposition, or if that says none, `name` of Content-Type. Disposition and ContentType tell what is wrong with a
+    header. Not a path: see MIME.SafeFileName. Some mail programs send a name as encoded words, which MIME.Header.Decode reads. The
+    headers are read anew by each call. *)
+PROCEDURE FileName*(part: Part): STRING;
+VAR media: MIME.Media; name, text: STRING; extended: INTEGER;
+BEGIN
+  IF part.disposition.isFile THEN name := part.disposition.filename
+  ELSIF (~part.known OR (part.dispositionStatus = MIME.Ok) OR (part.dispositionStatus = MIME.Missing)) & (ContentType(part, media) = MIME.Ok) THEN
+    extended := MIME.ExtendedParameter(media, "name", text);
+    IF (extended = MIME.Ok) OR ((extended = MIME.Missing) OR (extended = MIME.Unsupported)) & MIME.Parameter(media, "name", text) THEN
+      name := text
+    END
+  END
+RETURN name
+END FileName;
+
+(* Does the header say that this is a file? A broken one is searched for the words, since other programs may still read a name in it. *)
+PROCEDURE Suggests(text: STRING; disposition: BOOLEAN): BOOLEAN;
+VAR media: MIME.Media; name, value: STRING; k, at, status: INTEGER; hit: BOOLEAN;
+BEGIN
+  IF disposition THEN status := MIME.ParseType("x/" + text, media, at) ELSE status := MIME.ParseType(text, media, at) END;
+  IF status = MIME.Ok THEN
+    hit := disposition & ~MIME.Is(media, "x/inline") & ~MIME.Is(media, "x/form-data"); k := 0;
+    WHILE ~hit & MIME.ParameterAt(media, k, name, value) DO
+      INC(k); hit := (name = "filename") OR Text.StartsWith(name, "filename*") OR ~disposition & ((name = "name") OR Text.StartsWith(name, "name*"))
+    END
+  ELSE
+    name := Text.LowerASCII(Text.Trim(text));
+    IF disposition THEN
+      hit := (LEN(name) > 0) & ~Text.StartsWith(name, "inline") & ~Text.StartsWith(name, "form-data")
+          OR Text.Contains(name, "filename") OR Text.Contains(name, "attachment")
+    ELSE hit := Text.Contains(name, "name")
+    END
+  END
+RETURN hit
+END Suggests;
+
+(** Is this a file? TRUE as soon as Content-Disposition or Content-Type says attachment or looks like a file name, also if that header is
+    broken: other programs may show a name there. TRUE with an empty FileName: no name is certain, and Disposition tells why. The headers
+    are read anew by each call. *)
+PROCEDURE IsFile*(part: Part): BOOLEAN;
+VAR text: STRING;
+RETURN Header(part, "Content-Disposition", text) & Suggests(text, TRUE) OR Header(part, "Content-Type", text) & Suggests(text, FALSE)
+END IsFile;
+
+(** Undo the part's Content-Transfer-Encoding. `at` is the offset in part.content of a bad
+   byte, or -1. On failure `data` is unchanged. The whole content is decoded by each call, so keep the answer. *)
+PROCEDURE Decode*(part: Part; VAR data: BYTES; VAR at: INTEGER): INTEGER;
+VAR encoding: STRING;
+BEGIN
+  IF ~Header(part, "Content-Transfer-Encoding", encoding) THEN encoding := "" END
+RETURN MIME.Decode(encoding, part.content, data, at)
+END Decode;
+
+(** The part's content as text, its transfer encoding undone. Known are UTF-8, US-ASCII, ISO-8859-1 and windows-1252, and
+    a part that names no character set is read as UTF-8. Unsupported: another character set or transfer encoding.
+    Syntax: bytes that are no text in it. On failure `value` is unchanged. As with Decode, keep the answer. *)
+PROCEDURE AsText*(part: Part; VAR value: STRING): INTEGER;
+VAR media: MIME.Media; charset: STRING; data: BYTES; status, at: INTEGER;
+BEGIN
+  charset := "utf-8";
+  status := ContentType(part, media);
+  IF (status = MIME.Ok) & MIME.Parameter(media, "charset", charset) THEN END;
+  IF status = MIME.Ok THEN status := Decode(part, data, at) END;
+  IF status = MIME.Ok THEN status := Charset.Read(charset, data, value) END
+RETURN status
+END AsText;
+
+PROCEDURE ValidName(name: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(name)) & (name[i] > " ") & (ORD(name[i]) < 127) & (name[i] # ":") DO INC(i) END
+RETURN (LEN(name) > 0) & (i = LEN(name)) & ~Text.StartsWith(name, "--")
+END ValidName;
+
+PROCEDURE Trimmed(value: STRING): STRING;
+VAR i, k: INTEGER; s: STRING;
+BEGIN
+  i := 0; k := LEN(value);
+  WHILE (i < k) & (value[i] <= " ") DO INC(i) END;
+  WHILE (k > i) & (value[k - 1] <= " ") DO DEC(k) END;
+  ASSERT(Text.Substr(value, i, k - i, s))
+RETURN s
+END Trimmed;
+
+(** Set a header, replacing every one with this name. Outer blanks of the value are dropped.
+   Syntax refuses a name that is not a header name and any control character in the value,
+   CR, LF and NUL included. TooLarge: more headers than a reader accepts. *)
+PROCEDURE SetHeader*(VAR part: Part; name, value: STRING): INTEGER;
+VAR i, count, status: INTEGER; headers, n, v: STRING; done: BOOLEAN;
+BEGIN
+  IF ~ValidName(name) OR Charset.HasControl(value) THEN status := MIME.Syntax
+  ELSE
+    i := 0; done := FALSE; count := 0;
+    WHILE NextHeader(part.headers, i, n, v) DO
+      INC(count);
+      IF ~Text.EqualFoldASCII(n, name) THEN headers := headers + (n + ": " + v + CRLF)
+      ELSIF ~done THEN headers := headers + (name + ": " + Trimmed(value) + CRLF); done := TRUE
+      END
+    END;
+    IF ~done THEN headers := headers + (name + ": " + Trimmed(value) + CRLF); INC(count) END;
+    IF (Text.UTF8Length(headers) > Stream.MaxHeaderBytes - 2) OR (count > Stream.MaxHeaders) THEN status := MIME.TooLarge
+    ELSE part.headers := headers; Refresh(part); status := MIME.Ok
+    END
+  END
+RETURN status
+END SetHeader;
+
+(** Encode part.content as "base64" or "quoted-printable" and say so in its headers. Use it
+   for a body that must stay 7-bit, such as mail. *)
+PROCEDURE Encode*(VAR part: Part; encoding: STRING): INTEGER;
+VAR fresh: Part; status: INTEGER; before: STRING;
+BEGIN
+  fresh := part;
+  IF Header(part, "Content-Transfer-Encoding", before) THEN status := MIME.InvalidState
+  ELSE
+    status := MIME.Encode(encoding, part.content, fresh.content);
+    IF status = MIME.Ok THEN
+      status := SetHeader(fresh, "Content-Transfer-Encoding", Text.LowerASCII(Trimmed(encoding)))
+    END;
+    IF status = MIME.Ok THEN part := fresh END
+  END
+RETURN status
+END Encode;
+
+(* ---- Reading ---- *)
+
+PROCEDURE OpenBoundaryStream(VAR stream: Stream.Reader; boundary: STRING): INTEGER;
+VAR bytes: ARRAY Stream.MaxBoundary OF BYTE; i, status: INTEGER;
+BEGIN
+  status := MIME.BadBoundary;
+  IF LEN(boundary) <= Stream.MaxBoundary THEN
+    i := 0;
+    WHILE (i < LEN(boundary)) & (ORD(boundary[i]) < 128) DO bytes[i] := ORD(boundary[i]); INC(i) END;
+    IF i = LEN(boundary) THEN status := Stream.OpenPrefix(stream, bytes, i) END
+  END
+RETURN status
+END OpenBoundaryStream;
+
+(* Find the boundary in a multipart content type. Mail may split a long one by RFC 2231.
+   Forms may not, and two spellings at once are refused: readers would disagree. *)
+PROCEDURE BoundaryOf(contentType: STRING; VAR media: MIME.Media; VAR boundary: STRING): INTEGER;
+VAR status, extended, at: INTEGER; plain: BOOLEAN; other: STRING;
+BEGIN
+  status := MIME.ParseType(contentType, media, at);
+  IF status = MIME.Ok THEN
+    plain := MIME.Parameter(media, "boundary", boundary);
+    extended := MIME.ExtendedParameter(media, "boundary", other);
+    IF ~MIME.Is(media, "multipart/*") THEN status := MIME.NotMultipart
+    ELSIF plain THEN
+      IF extended # MIME.Missing THEN status := MIME.BadBoundary END
+    ELSIF (extended = MIME.Ok) & ~MIME.Is(media, "multipart/form-data") THEN boundary := other
+    ELSE status := MIME.BadBoundary
+    END
+  END
+RETURN status
+END BoundaryOf;
+
+(** Open a MIME.Stream reader for this content type. *)
+PROCEDURE OpenStream*(VAR stream: Stream.Reader; contentType: STRING): INTEGER;
+VAR media: MIME.Media; boundary: STRING; status: INTEGER;
+BEGIN
+  status := BoundaryOf(contentType, media, boundary);
+  IF status = MIME.Ok THEN status := OpenBoundaryStream(stream, boundary) END
+RETURN status
+END OpenStream;
+
+(** After a stream's Part event: that part's headers, with empty content. Syntax: a header
+   is not UTF-8. *)
+PROCEDURE StreamPart*(VAR stream: Stream.Reader; VAR part: Part): INTEGER;
+VAR block: ARRAY Stream.MaxHeaderCopy OF BYTE; range: Bytes.Range; fresh: Part; status, at: INTEGER;
+BEGIN
+  range.start := 0;
+  status := Stream.CopyHeaders(stream, block, range.count);
+  IF status = MIME.Ok THEN
+    IF Text.DecodeField(block, range, fresh.headers, at) # U.Ok THEN status := MIME.Syntax
+    ELSE Refresh(fresh); part := fresh
+    END
+  END
+RETURN status
+END StreamPart;
+
+(** Read a body whose boundary is already known. *)
+PROCEDURE OpenBoundary*(VAR reader: Reader; boundary: STRING; body: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := OpenBoundaryStream(reader.stream, boundary);
+  IF status = MIME.Ok THEN
+    reader.body := body; reader.state := Reading; reader.status := MIME.Ok; reader.errorAt := -1;
+    reader.started := FALSE; reader.form := FALSE; reader.digest := FALSE;
+    Stream.Defaults(reader.limits)
+  END
+RETURN status
+END OpenBoundary;
+
+(** Read a body that arrived with this Content-Type. NotMultipart and BadBoundary say what is
+   wrong with the type. On failure `reader` is unchanged. In multipart/form-data every part
+   must carry a form-data disposition with a name. *)
+PROCEDURE Open*(VAR reader: Reader; contentType: STRING; body: BYTES): INTEGER;
+VAR media: MIME.Media; boundary: STRING; status: INTEGER;
+BEGIN
+  status := BoundaryOf(contentType, media, boundary);
+  IF status = MIME.Ok THEN status := OpenBoundary(reader, boundary, body) END;
+  IF status = MIME.Ok THEN
+    reader.form := MIME.Is(media, "multipart/form-data");
+    reader.digest := MIME.Is(media, "multipart/digest")
+  END
+RETURN status
+END Open;
+
+(** The limits that a new reader has: 1000 parts, 16384 bytes of headers in a part, and 1 GiB in all. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN Stream.Defaults(limits)
+END Defaults;
+
+(** Replace the default limits. Call between Open and the first Next. *)
+PROCEDURE Limit*(VAR reader: Reader; limits: Limits): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (reader.state # Reading) OR reader.started THEN status := MIME.InvalidState
+  ELSE
+    status := Stream.Limit(reader.stream, limits);
+    IF status = MIME.Ok THEN reader.limits := limits END
+  END
+RETURN status
+END Limit;
+
+(** Offset in the body of what stopped Next, or -1. A fault in what a header means, rather
+   than in its form, is reported at the start of that part's headers. *)
+PROCEDURE ErrorAt*(VAR reader: Reader): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF reader.state = Failed THEN at := reader.errorAt ELSE at := -1 END
+RETURN at
+END ErrorAt;
+
+PROCEDURE Fail(VAR reader: Reader; status, at: INTEGER);
+BEGIN reader.state := Failed; reader.status := status; reader.errorAt := at
+END Fail;
+
+(* A form part must say which field it is. *)
+PROCEDURE FormStatus(part: Part): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := part.dispositionStatus;
+  IF ~part.known THEN status := MIME.Missing
+  ELSIF (status = MIME.Ok) & (part.disposition.kind # "form-data") THEN status := MIME.Syntax
+  END
+RETURN status
+END FormStatus;
+
+(** Read the next part. Ok: `part` is complete. Done: the closing delimiter was reached. Any
+   other status is a failure, leaves `part` unchanged and repeats. Text before the first and
+   after the last delimiter is not part of the message and is skipped. *)
+PROCEDURE Next*(VAR reader: Reader; VAR part: Part): INTEGER;
+VAR src, dst: ARRAY Window OF BYTE; input: Bytes.Range; fresh: Part; size, count, event, status: INTEGER;
+BEGIN
+  input.start := 0; input.count := 0; size := 256;
+  IF (reader.state = Reading) & ~reader.started THEN
+    reader.started := TRUE;
+    IF LEN(reader.body) > reader.limits.totalBytes THEN
+      Fail(reader, MIME.TooLarge, reader.limits.totalBytes)
+    END
+  END;
+  IF reader.state = Closed THEN event := MIME.InvalidState
+  ELSIF reader.state = Failed THEN event := reader.status
+  ELSE
+    REPEAT
+      event := Stream.Next(reader.stream, src, input, dst, count);
+      IF event = MIME.NeedInput THEN
+        (* The stream knows how far it got, so no window has to outlive this call. *)
+        input.start := Stream.Offset(reader.stream);
+        input.count := LEN(reader.body) - input.start;
+        IF input.count = 0 THEN Stream.Finish(reader.stream)
+        ELSIF input.count > size THEN input.count := size
+        END;
+        ASSERT(Managed.CopyFrom(reader.body, input, src, 0));
+        input.start := 0;
+        IF size < Window THEN size := size * 2 END
+      ELSIF event = MIME.Part THEN
+        status := StreamPart(reader.stream, fresh);
+        fresh.digest := reader.digest;
+        IF (status = MIME.Ok) & reader.form THEN status := FormStatus(fresh) END;
+        IF status # MIME.Ok THEN
+          Fail(reader, status, Stream.HeaderStart(reader.stream)); event := status
+        END
+      ELSIF event = MIME.Data THEN Append(fresh.content, dst, count)
+      ELSIF MIME.Failed(event) THEN Fail(reader, event, Stream.ErrorAt(reader.stream))
+      END
+    UNTIL (event = MIME.PartEnd) OR (event = MIME.Done) OR MIME.Failed(event);
+    IF event = MIME.PartEnd THEN part := fresh; event := MIME.Ok END
+  END
+RETURN event
+END Next;
+
+(* ---- Writing ---- *)
+
+(** Begin a multipart body of any subtype, such as "multipart/mixed". A boundary parameter in
+   the type is used as given. Otherwise Finish derives one. On failure w is unchanged. *)
+PROCEDURE Start*(VAR w: Writer; contentType: STRING): INTEGER;
+VAR fresh: Writer; probe: Stream.Reader; boundary, other: STRING; status, at: INTEGER;
+BEGIN
+  status := MIME.ParseType(contentType, fresh.media, at);
+  IF status = MIME.Ok THEN
+    IF ~MIME.Is(fresh.media, "multipart/*") THEN status := MIME.NotMultipart
+    ELSIF MIME.ExtendedParameter(fresh.media, "boundary", other) # MIME.Missing THEN status := MIME.BadBoundary
+    ELSIF MIME.Parameter(fresh.media, "boundary", boundary) THEN
+      status := OpenBoundaryStream(probe, boundary)
+    END
+  END;
+  IF status = MIME.Ok THEN
+    fresh.kind := Other;
+    IF MIME.Is(fresh.media, "multipart/form-data") THEN fresh.kind := Form END;
+    w := fresh
+  END
+RETURN status
+END Start;
+
+(** Begin a multipart/form-data body. *)
+PROCEDURE StartForm*(VAR w: Writer);
+BEGIN ASSERT(Start(w, "multipart/form-data") = MIME.Ok)
+END StartForm;
+
+(** Add a part as it is. In a form it needs a form-data disposition with a name. TooLarge: a reader with the default limits would refuse
+    the body, because it has more parts than MIME.Stream.Defaults allows, or this part has more bytes of headers. Every Add call either
+    adds one whole part or changes nothing. *)
+PROCEDURE Add*(VAR w: Writer; part: Part): INTEGER;
+VAR status, size, i: INTEGER; head: BYTES; limits: Limits; length: ARRAY 8 OF BYTE; (* LIMITS.md#length-of-a-part *)
+BEGIN
+  status := MIME.Ok;
+  IF w.kind = 0 THEN status := MIME.InvalidState
+  ELSIF w.kind = Form THEN status := FormStatus(part)
+  END;
+  IF status = MIME.Ok THEN
+    head := Text.Encode(part.headers + CRLF); Defaults(limits);
+    IF (w.count >= limits.parts) OR (LEN(head) > limits.headerBytes) THEN status := MIME.TooLarge END
+  END;
+  IF status = MIME.Ok THEN
+    size := LEN(head) + LEN(part.content);
+    FOR i := 7 TO 0 BY -1 DO length[i] := size MOD 256; size := size DIV 256 END;
+    (* Separate appends let the runtime extend the value in place. *)
+    w.parts := w.parts + (BYTES(length) + head); w.parts := w.parts + part.content;
+    INC(w.count)
+  END
+RETURN status
+END Add;
+
+PROCEDURE SetDisposition(VAR part: Part; kind, name, filename: STRING; isFile: BOOLEAN): INTEGER;
+VAR d: MIME.Disposition; text: STRING; status: INTEGER;
+BEGIN
+  d.kind := kind; d.name := name; d.filename := filename; d.isFile := isFile;
+  status := MIME.FormatDisposition(d, text);
+  IF status = MIME.Ok THEN status := SetHeader(part, "Content-Disposition", text) END
+RETURN status
+END SetDisposition;
+
+(* Set Content-Type after checking it. An empty one means unknown bytes. *)
+PROCEDURE SetType(VAR part: Part; contentType: STRING): INTEGER;
+VAR media: MIME.Media; text: STRING; status, at: INTEGER;
+BEGIN
+  text := contentType; IF LEN(text) = 0 THEN text := "application/octet-stream" END;
+  status := MIME.ParseType(text, media, at);
+  IF status = MIME.Ok THEN status := SetHeader(part, "Content-Type", MIME.FormatType(media)) END
+RETURN status
+END SetType;
+
+(** Add a form field with a text value, sent as UTF-8. InvalidState: not a form. *)
+PROCEDURE AddField*(VAR w: Writer; name, value: STRING): INTEGER;
+VAR part: Part; status: INTEGER;
+BEGIN
+  IF w.kind # Form THEN status := MIME.InvalidState
+  ELSE status := SetDisposition(part, "form-data", name, "", FALSE)
+  END;
+  IF status = MIME.Ok THEN part.content := Text.Encode(value); status := Add(w, part) END
+RETURN status
+END AddField;
+
+(** Add a file to a form. An empty contentType means application/octet-stream. *)
+PROCEDURE AddFile*(VAR w: Writer; name, filename, contentType: STRING; data: BYTES): INTEGER;
+VAR part: Part; status: INTEGER;
+BEGIN
+  IF w.kind # Form THEN status := MIME.InvalidState
+  ELSE status := SetDisposition(part, "form-data", name, filename, TRUE)
+  END;
+  IF status = MIME.Ok THEN status := SetType(part, contentType) END;
+  IF status = MIME.Ok THEN part.content := data; status := Add(w, part) END
+RETURN status
+END AddFile;
+
+(* Every line end becomes CR LF. FALSE if a CR stands alone. *)
+PROCEDURE Lines(value: STRING; VAR text: STRING): BOOLEAN;
+VAR result: STRING; i, start: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; start := 0; ok := TRUE;
+  WHILE ok & (i < LEN(value)) DO
+    IF value[i] = "\r" THEN
+      ok := (i + 1 < LEN(value)) & (value[i + 1] = "\n"); INC(i, 2)
+    ELSE
+      IF value[i] = "\n" THEN result := result + (Slice(value, start, i) + CRLF); start := i + 1 END;
+      INC(i)
+    END
+  END;
+  IF ok THEN text := result + Slice(value, start, LEN(value)) END
+RETURN ok
+END Lines;
+
+(** Add plain text to a body that is not a form, as 7-bit quoted-printable UTF-8. Line ends may be LF or CR LF, and arrive as CR LF, as mail
+    has them. Syntax: a CR stands alone. For data that must arrive byte for byte take AddAttachment, or set the content of a part, then call
+    Encode and Add. *)
+PROCEDURE AddText*(VAR w: Writer; value: STRING): INTEGER;
+VAR part: Part; text: STRING; status: INTEGER;
+BEGIN
+  IF w.kind # Other THEN status := MIME.InvalidState
+  ELSIF ~Lines(value, text) THEN status := MIME.Syntax
+  ELSE status := SetType(part, "text/plain; charset=utf-8")
+  END;
+  IF status = MIME.Ok THEN
+    part.content := Text.Encode(text); status := Encode(part, "quoted-printable")
+  END;
+  IF status = MIME.Ok THEN status := Add(w, part) END
+RETURN status
+END AddText;
+
+(** Attach a file to a body that is not a form, as Base64. *)
+PROCEDURE AddAttachment*(VAR w: Writer; filename, contentType: STRING; data: BYTES): INTEGER;
+VAR part: Part; status: INTEGER;
+BEGIN
+  IF w.kind # Other THEN status := MIME.InvalidState
+  ELSE status := SetDisposition(part, "attachment", "", filename, TRUE)
+  END;
+  IF status = MIME.Ok THEN status := SetType(part, contentType) END;
+  IF status = MIME.Ok THEN part.content := data; status := Encode(part, "base64") END;
+  IF status = MIME.Ok THEN status := Add(w, part) END
+RETURN status
+END AddAttachment;
+
+(* Count where `needle` occurs in data and, for each hexadecimal digit, how many of those
+   places are followed by it. *)
+PROCEDURE Census(data, needle: BYTES; VAR following: ARRAY OF INTEGER): INTEGER;
+VAR i, k, d, total: INTEGER;
+BEGIN
+  total := 0; FOR k := 0 TO 15 DO following[k] := 0 END; (* LIMITS.md#boundary-digits *)
+  FOR i := 0 TO LEN(data) - LEN(needle) DO
+    k := 0; WHILE (k < LEN(needle)) & (data[i + k] = needle[k]) DO INC(k) END;
+    IF k = LEN(needle) THEN
+      INC(total);
+      IF i + k < LEN(data) THEN
+        d := data[i + k];
+        IF (d >= 48) & (d <= 57) THEN INC(following[d - 48])
+        ELSIF (d >= 97) & (d <= 102) THEN INC(following[d - 87])
+        END
+      END
+    END
+  END
+RETURN total
+END Census;
+
+(* Find a boundary that occurs nowhere in the parts. While the candidate occurs n times,
+   extend it with the digit that follows it least often, at most n DIV 16 times. So n
+   reaches 0 within 16 steps, whatever a sender put in the content. *)
+PROCEDURE Derive(parts: BYTES): STRING;
+VAR boundary: STRING; following: ARRAY 16 OF INTEGER; k, least: INTEGER; (* LIMITS.md#boundary-digits *)
+BEGIN
+  boundary := Stem;
+  WHILE Census(parts, Text.Encode(boundary), following) > 0 DO
+    least := 0;
+    FOR k := 1 TO 15 DO IF following[k] < following[least] THEN least := k END END; (* LIMITS.md#boundary-digits *)
+    IF least < 10 THEN boundary := boundary + STR(CHR(48 + least))
+    ELSE boundary := boundary + STR(CHR(87 + least))
+    END
+  END
+RETURN boundary
+END Derive;
+
+(** End the body. `contentType` is the Content-Type to send with it, boundary included.
+   Collision: the boundary given to Start occurs in a part. Missing: no part was added, which
+   only a form allows. TooLarge: a reader with the default limits would refuse the body or its type for their length. On success w must
+   be started again; on failure nothing changes. *)
+PROCEDURE Finish*(VAR w: Writer; VAR contentType: STRING; VAR body: BYTES): INTEGER;
+VAR media: MIME.Media; boundary: STRING; line, result: BYTES; fresh: Writer; limits: Limits;
+    following: ARRAY 16 OF INTEGER; status, i, k, size: INTEGER; (* LIMITS.md#boundary-digits *)
+BEGIN
+  IF w.kind = 0 THEN status := MIME.InvalidState
+  ELSIF (w.count = 0) & (w.kind # Form) THEN status := MIME.Missing
+  ELSE
+    media := w.media; status := MIME.Ok;
+    IF MIME.Parameter(media, "boundary", boundary) THEN
+      IF Census(w.parts, Text.Encode(boundary), following) > 0 THEN status := MIME.Collision END
+    ELSE
+      boundary := Derive(w.parts);
+      status := MIME.SetParameter(media, "boundary", boundary)
+    END
+  END;
+  IF status = MIME.Ok THEN
+    Defaults(limits); line := Text.Encode("--" + boundary + CRLF); i := 0;
+    size := LEN(w.parts) + (w.count + 1) * (LEN(line) + 2) - w.count * 8;   (* LIMITS.md#length-of-a-part *)
+    IF (LEN(MIME.FormatType(media)) > MIME.MaxText) OR (size > limits.totalBytes) THEN status := MIME.TooLarge END
+  END;
+  IF status = MIME.Ok THEN
+    WHILE i < LEN(w.parts) DO
+      size := 0; FOR k := 0 TO 7 DO size := size * 256 + w.parts[i + k] END; (* LIMITS.md#length-of-a-part *)
+      result := result + line;
+      AppendRange(result, w.parts, i + 8, size);
+      result := result + Text.Encode(CRLF);
+      i := i + 8 + size
+    END;
+    body := result + Text.Encode("--" + boundary + "--" + CRLF);
+    contentType := MIME.FormatType(media);
+    w := fresh
+  END
+RETURN status
+END Finish;
+END MIME.Multipart.

@@ -1,0 +1,120 @@
+MODULE Decoder;
+(* Reads back what the library wrote, by the RFCs and as plainly as possible. It shares nothing
+   with the library, trusts nothing, and stops at whatever is not as the RFCs say. *)
+IMPORT C := Chars, Text;
+
+(* The text's UTF-8 as characters 0 to 255. RFC 3629, section 3. *)
+PROCEDURE UTF8*(text: STRING): STRING;
+VAR s: STRING; i, c: INTEGER;
+BEGIN
+  s := "";
+  FOR i := 0 TO LEN(text) - 1 DO
+    c := ORD(text[i]);
+    IF c < 80H THEN s := s + C.Of(c)
+    ELSIF c < 800H THEN s := s + C.Of(0C0H + c DIV 64) + C.Of(80H + c MOD 64)
+    ELSIF c < 10000H THEN s := s + C.Of(0E0H + c DIV 4096) + C.Of(80H + c DIV 64 MOD 64) + C.Of(80H + c MOD 64)
+    ELSE s := s + C.Of(0F0H + c DIV 262144) + C.Of(80H + c DIV 4096 MOD 64) + C.Of(80H + c DIV 64 MOD 64) + C.Of(80H + c MOD 64)
+    END
+  END
+RETURN s
+END UTF8;
+
+PROCEDURE Raw*(data: BYTES): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN s := ""; FOR i := 0 TO LEN(data) - 1 DO s := s + C.Of(data[i]) END
+RETURN s
+END Raw;
+
+(* The value of a two-digit hexadecimal number. *)
+PROCEDURE Hex(s: STRING; at: INTEGER): INTEGER;
+VAR value, i, c: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := at TO at + 1 DO
+    c := C.At(s, i); ASSERT((c >= 48) & (c <= 57) OR (c >= 65) & (c <= 70));
+    IF c >= 65 THEN DEC(c, 7) END; value := 16 * value + c - 48
+  END
+RETURN value
+END Hex;
+
+(* RFC 2045, 6.8: lines of at most 76, padding only at the end. *)
+PROCEDURE Base64*(s: STRING): STRING;
+CONST Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+VAR out: STRING; i, k, digit, column, bits, group, padding: INTEGER;
+BEGIN
+  out := ""; i := 0; column := 0; bits := 0; group := 0; padding := 0;
+  WHILE i < LEN(s) DO
+    IF C.Is(s, i, "\r\n") THEN ASSERT(column > 0); column := 0; INC(i, 2)
+    ELSE
+      INC(column); ASSERT(column <= 76);
+      IF s[i] = "=" THEN INC(padding); ASSERT((padding <= 2) & (bits > 0)); DEC(bits, 2)
+      ELSE
+        ASSERT(padding = 0); digit := -1; FOR k := 0 TO 63 DO IF Letters[k] = s[i] THEN digit := k END END; ASSERT(digit >= 0);
+        group := group * 64 + digit; INC(bits, 6);
+        IF bits >= 8 THEN DEC(bits, 8); out := out + C.Of(ASR(group, bits) MOD 256); group := group MOD LSL(1, bits) END
+      END;
+      INC(i)
+    END
+  END;
+  ASSERT((bits = 0) & (group = 0))
+RETURN out
+END Base64;
+
+(* RFC 2045, 6.7: lines of at most 76, no blank at the end of a line. *)
+PROCEDURE QuotedPrintable*(s: STRING): STRING;
+VAR out: STRING; i, start, stop: INTEGER; blank: BOOLEAN;
+BEGIN
+  out := ""; start := 0; i := 0; blank := FALSE;
+  WHILE i < LEN(s) DO
+    IF C.Is(s, i, "\r\n") THEN ASSERT(~blank & (i - start <= 76)); out := out + "\r\n"; INC(i, 2); start := i
+    ELSIF C.Is(s, i, "=\r\n") THEN ASSERT(i + 1 - start <= 76); INC(i, 3); start := i; blank := FALSE
+    ELSIF s[i] = "=" THEN out := out + C.Of(Hex(s, i + 1)); INC(i, 3); blank := FALSE
+    ELSE
+      stop := ORD(s[i]); ASSERT((stop >= 32) & (stop < 127) OR (stop = 9));
+      blank := (stop = 32) OR (stop = 9); out := out + C.Of(stop); INC(i)
+    END
+  END;
+  ASSERT(~blank & (LEN(s) - start <= 76))
+RETURN out
+END QuotedPrintable;
+
+(* The value of a header in name=value lines. There is exactly one of that name. *)
+PROCEDURE Header*(head, name: STRING): STRING;
+VAR line, rest, value: STRING; count: INTEGER;
+BEGIN
+  count := 0; value := ""; rest := head;
+  WHILE Text.Cut(rest, "\n", line, rest) DO
+    IF Text.RemovePrefix(line, name + "=", line) THEN value := line; INC(count) END
+  END;
+  ASSERT(count = 1)
+RETURN value
+END Header;
+
+(* Take ; name=value off the front of a header's rest, with its value decoded: a quoted string of
+   RFC 822, a token, or for a name with a star the percent form of RFC 2231. As bytes. *)
+PROCEDURE Parameter*(VAR rest: STRING; VAR name, value: STRING);
+VAR i, start: INTEGER; coded: STRING;
+BEGIN
+  ASSERT(C.Is(rest, 0, "; ")); i := 2; WHILE C.At(rest, i) # ORD("=") DO INC(i); ASSERT(i < LEN(rest)) END;
+  name := C.Part(rest, 2, i); INC(i); value := "";
+  IF C.At(rest, i) = 34 THEN
+    INC(i);
+    WHILE C.At(rest, i) # 34 DO
+      IF C.At(rest, i) = 92 THEN INC(i) END; ASSERT(i < LEN(rest)); value := value + C.Of(C.At(rest, i)); INC(i)
+    END;
+    INC(i)
+  ELSE
+    start := i; WHILE (i < LEN(rest)) & (rest[i] # ";") DO ASSERT(rest[i] > " "); INC(i) END;
+    value := C.Part(rest, start, i)
+  END;
+  rest := C.Part(rest, i, LEN(rest));
+  IF Text.RemoveSuffix(name, "*", name) THEN
+    ASSERT(Text.RemovePrefix(value, "UTF-8''", coded)); value := ""; i := 0;
+    WHILE i < LEN(coded) DO
+      IF coded[i] = "%" THEN value := value + C.Of(Hex(coded, i + 1)); INC(i, 3)
+      ELSE ASSERT(coded[i] < 80X); value := value + STR(coded[i]); INC(i)
+      END
+    END
+  END
+END Parameter;
+END Decoder.

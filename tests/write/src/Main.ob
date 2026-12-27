@@ -1,0 +1,267 @@
+MODULE Main;
+(* Building bodies, reading them back, transfer encodings on values, hostile content. *)
+IMPORT Bytes, MIME, Multipart := MIME.Multipart, Stream := MIME.Stream, Text;
+
+VAR at: INTEGER; blank: Multipart.Part;
+
+PROCEDURE B(s: STRING): BYTES;
+RETURN Text.Encode(s)
+END B;
+
+(* Every byte value, so NUL, CR, LF and invalid UTF-8 are covered. *)
+PROCEDURE AllBytes(): BYTES;
+VAR a: ARRAY 256 OF BYTE; i: INTEGER;
+BEGIN FOR i := 0 TO 255 DO a[i] := i END
+RETURN BYTES(a)
+END AllBytes;
+
+PROCEDURE Forms;
+VAR w: Multipart.Writer; r: Multipart.Reader; p: Multipart.Part; t, v: STRING; body: BYTES;
+BEGIN
+  t := "kept"; body := B("kept");
+  ASSERT(Multipart.AddField(w, "a", "b") = MIME.InvalidState);
+  ASSERT(Multipart.Add(w, p) = MIME.InvalidState);
+  ASSERT((Multipart.Finish(w, t, body) = MIME.InvalidState) & (t = "kept") & (body = B("kept")));
+
+  Multipart.StartForm(w);
+  ASSERT(Multipart.AddField(w, "title", "né\r\n--x") = MIME.Ok);
+  ASSERT(Multipart.AddFile(w, "f\"1\"", "a\\b;é.bin", "", AllBytes()) = MIME.Ok);
+  ASSERT(Multipart.AddFile(w, "", "", "Text/Plain;charset=\"a b\"", B("")) = MIME.Ok);
+  ASSERT(Multipart.AddText(w, "x") = MIME.InvalidState);
+  ASSERT(Multipart.AddAttachment(w, "x", "", B("")) = MIME.InvalidState);
+  ASSERT(Multipart.Add(w, p) = MIME.Missing);
+  ASSERT(Multipart.Finish(w, t, body) = MIME.Ok);
+  ASSERT(t = "multipart/form-data; boundary=oberon-mime-");
+  ASSERT(body = B("--oberon-mime-\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nné\r\n--x\r\n--oberon-mime-\r\nContent-Disposition: form-data; name=\"f\\\"1\\\"\"; filename=\"a\\\\b;é.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n") + AllBytes() + B("\r\n--oberon-mime-\r\nContent-Disposition: form-data; name=\"\"; filename=\"\"\r\nContent-Type: text/plain; charset=\"a b\"\r\n\r\n\r\n--oberon-mime---\r\n"));
+  ASSERT(Multipart.Finish(w, t, body) = MIME.InvalidState);
+
+  ASSERT(Multipart.Open(r, t, body) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Name(p) = "title") & ~Multipart.IsFile(p));
+  ASSERT((Multipart.AsText(p, v) = MIME.Ok) & (v = "né\r\n--x"));
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Name(p) = "f\"1\"") & (Multipart.FileName(p) = "a\\b;é.bin"));
+  ASSERT(p.content = AllBytes());
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & Multipart.IsFile(p) & (Multipart.FileName(p) = "") & (LEN(p.content) = 0));
+  ASSERT((Multipart.AsText(p, v) = MIME.Unsupported) & (v = "né\r\n--x"));
+  ASSERT(Multipart.Next(r, p) = MIME.Done);
+
+  Multipart.StartForm(w); ASSERT((Multipart.Finish(w, t, body) = MIME.Ok) & (body = B("--oberon-mime---\r\n")));
+  ASSERT((Multipart.Open(r, t, body) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Done))
+END Forms;
+
+(* The part survives a body of its own. *)
+PROCEDURE Again(p: Multipart.Part): BOOLEAN;
+VAR w: Multipart.Writer; r: Multipart.Reader; q: Multipart.Part; t, n, v, n2, v2: STRING; body: BYTES; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+  ASSERT((Multipart.Add(w, p) = MIME.Ok) & (Multipart.Finish(w, t, body) = MIME.Ok));
+  ASSERT((Multipart.Open(r, t, body) = MIME.Ok) & (Multipart.Next(r, q) = MIME.Ok));
+  ok := (q.content = p.content) & (Multipart.HeaderCount(q) = Multipart.HeaderCount(p)); i := 0;
+  WHILE ok & Multipart.HeaderAt(p, i, n, v) DO
+    ok := Multipart.HeaderAt(q, i, n2, v2) & (n = n2) & (v = v2); INC(i)
+  END
+RETURN ok & (Multipart.Next(r, q) = MIME.Done)
+END Again;
+
+(* No name, value or type can start a header or a delimiter of its own. *)
+PROCEDURE Injection;
+VAR w: Multipart.Writer; p: Multipart.Part; t, v, bad: STRING; body: BYTES; i: INTEGER;
+BEGIN
+  Multipart.StartForm(w); ASSERT(Multipart.AddField(w, "ok", "1") = MIME.Ok);
+  FOR i := 0 TO 31 DO
+    IF i # 9 THEN
+      bad := "a" + STR(CHR(i)) + "b";
+      ASSERT(Multipart.AddField(w, bad, "x") = MIME.Syntax);
+      ASSERT(Multipart.AddFile(w, bad, "x", "", B("")) = MIME.Syntax);
+      ASSERT(Multipart.AddFile(w, "x", bad, "", B("")) = MIME.Syntax);
+      ASSERT(Multipart.AddFile(w, "x", "x", "a/b; c=\"" + bad + "\"", B("")) = MIME.Syntax);
+      ASSERT(Multipart.SetHeader(p, "X", bad) = MIME.Syntax);
+      ASSERT(Multipart.SetHeader(p, bad, "x") = MIME.Syntax)
+    END
+  END;
+  ASSERT(Multipart.SetHeader(p, "", "x") = MIME.Syntax); ASSERT(Multipart.SetHeader(p, "a:b", "x") = MIME.Syntax);
+  ASSERT(Multipart.SetHeader(p, "a b", "x") = MIME.Syntax); ASSERT(Multipart.SetHeader(p, "é", "x") = MIME.Syntax);
+  ASSERT(Multipart.SetHeader(p, "--a", "x") = MIME.Syntax); ASSERT(Multipart.SetHeader(p, "X", "a\u{7f}") = MIME.Syntax);
+  ASSERT(Multipart.HeaderCount(p) = 0);
+  ASSERT(Multipart.Finish(w, t, body) = MIME.Ok);
+  ASSERT(body = B("--oberon-mime-\r\nContent-Disposition: form-data; name=\"ok\"\r\n\r\n1\r\n--oberon-mime---\r\n"));
+
+  ASSERT(Multipart.SetHeader(p, "X-One", " 1\t2 ") = MIME.Ok); ASSERT(Multipart.SetHeader(p, "Two", "") = MIME.Ok);
+  ASSERT(Multipart.SetHeader(p, "x-one", "né") = MIME.Ok);
+  ASSERT(Multipart.Header(p, "X-ONE", v) & (v = "né") & (Multipart.HeaderCount(p) = 2));
+  ASSERT(Multipart.HeaderAt(p, 0, t, v) & (t = "x-one")); ASSERT(Multipart.Header(p, "two", v) & (v = ""));
+  (* The disposition always follows the header. *)
+  ASSERT(Multipart.SetHeader(p, "Content-Disposition", "attachment; filename=a") = MIME.Ok);
+  ASSERT(Multipart.IsFile(p) & (Multipart.FileName(p) = "a"));
+  ASSERT(Multipart.SetHeader(p, "Content-Disposition", "inline") = MIME.Ok); ASSERT(~Multipart.IsFile(p));
+  (* A part holds no more header bytes than a reader takes: 16384 with the blank line. *)
+  p := blank; ASSERT(Text.Repeat("v", 16384 - 2 - 5, v));
+  ASSERT(Multipart.SetHeader(p, "X", v + "v") = MIME.TooLarge); ASSERT(Multipart.HeaderCount(p) = 0);
+  ASSERT(Multipart.SetHeader(p, "X", v) = MIME.Ok); ASSERT(Again(p));
+  p := blank; FOR i := 1 TO 128 DO ASSERT(Multipart.SetHeader(p, "X" + Text.FromInt(i), "") = MIME.Ok) END;
+  ASSERT(Multipart.SetHeader(p, "X1", "again") = MIME.Ok); ASSERT(Multipart.SetHeader(p, "Y", "") = MIME.TooLarge);
+  ASSERT(Again(p))
+END Injection;
+
+PROCEDURE Mail;
+VAR w: Multipart.Writer; r: Multipart.Reader; p, before: Multipart.Part; t, v, n: STRING; body, data: BYTES; i: INTEGER;
+BEGIN
+  ASSERT(Multipart.Start(w, "text/plain") = MIME.NotMultipart); ASSERT(Multipart.Start(w, "multipart") = MIME.Syntax);
+  ASSERT(Multipart.Start(w, "multipart/mixed; boundary=\"a*\"") = MIME.BadBoundary);
+  ASSERT(Multipart.Start(w, "multipart/mixed; boundary*=utf-8''a") = MIME.BadBoundary);
+  ASSERT(Multipart.AddText(w, "x") = MIME.InvalidState);
+  ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+  ASSERT((Multipart.Finish(w, t, body) = MIME.Missing) & (t = ""));
+  ASSERT(Multipart.AddField(w, "a", "b") = MIME.InvalidState);
+  ASSERT(Multipart.AddFile(w, "a", "b", "", B("")) = MIME.InvalidState);
+  ASSERT(Multipart.AddText(w, "Très bien \r\n") = MIME.Ok);
+  ASSERT(Multipart.AddAttachment(w, "é.bin", "", AllBytes()) = MIME.Ok);
+  ASSERT(Multipart.Finish(w, t, body) = MIME.Ok);
+  FOR i := 0 TO LEN(body) - 1 DO ASSERT(body[i] < 128) END;
+  ASSERT(Multipart.Open(r, t, body) = MIME.Ok); ASSERT(Multipart.Next(r, p) = MIME.Ok);
+  ASSERT(p.content = B("Tr=C3=A8s bien=20\r\n"));
+  ASSERT((Multipart.AsText(p, v) = MIME.Ok) & (v = "Très bien \r\n"));
+  ASSERT(Multipart.Next(r, p) = MIME.Ok); ASSERT(Multipart.FileName(p) = "é.bin");
+  ASSERT((Multipart.Decode(p, data, at) = MIME.Ok) & (at = -1) & (data = AllBytes()));
+  before := p; ASSERT((Multipart.Encode(p, "base64") = MIME.InvalidState) & (p.content = before.content));
+  p.content := B("AA*="); ASSERT((Multipart.Decode(p, data, at) = MIME.Syntax) & (at = 2) & (data = AllBytes()));
+  ASSERT((Multipart.AsText(p, v) = MIME.Syntax) & (v = "Très bien \r\n"));
+  p := blank; p.content := B("a=");
+  ASSERT((Multipart.Encode(p, "x-uuencode") = MIME.Unsupported) & (Multipart.HeaderCount(p) = 0));
+  ASSERT((Multipart.Encode(p, " Quoted-Printable ") = MIME.Ok) & (p.content = B("a=3D")));
+  ASSERT(Multipart.Header(p, "content-transfer-encoding", n) & (n = "quoted-printable"));
+  p := blank; p.content := AllBytes(); ASSERT(Multipart.AsText(p, v) = MIME.Syntax);
+  ASSERT((Multipart.SetHeader(p, "Content-Type", "nonsense") = MIME.Ok) & (Multipart.AsText(p, v) = MIME.Syntax))
+END Mail;
+
+PROCEDURE Digit(n: INTEGER): STRING;
+RETURN Text.FromIntBase(n, 16)
+END Digit;
+
+PROCEDURE Boundaries;
+VAR w, keep: Multipart.Writer; r: Multipart.Reader; p: Multipart.Part; t, inner, s: STRING; body, nested, data: BYTES; i, k: INTEGER;
+BEGIN
+  ASSERT(Multipart.Start(w, "multipart/mixed; boundary=\"my b\"; x=1") = MIME.Ok);
+  p.content := B("my "); ASSERT(Multipart.Add(w, p) = MIME.Ok); keep := w;
+  p.content := B("not my b."); ASSERT(Multipart.Add(w, p) = MIME.Ok);
+  ASSERT((Multipart.Finish(w, t, body) = MIME.Collision) & (t = "") & (LEN(body) = 0));
+  ASSERT(Multipart.Finish(keep, t, body) = MIME.Ok); ASSERT(t = "multipart/mixed; boundary=\"my b\"; x=1");
+  ASSERT(body = B("--my b\r\n\r\nmy \r\n--my b--\r\n"));
+
+  (* Each level of nesting gets a boundary of its own. *)
+  nested := B("core"); inner := "";
+  FOR i := 1 TO 20 DO
+    ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+    p.content := nested; data := nested; ASSERT(Multipart.Add(w, p) = MIME.Ok);
+    ASSERT(Multipart.Finish(w, t, nested) = MIME.Ok); ASSERT(t # inner);
+    ASSERT((Multipart.Open(r, t, nested) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Ok) & (p.content = data));
+    ASSERT(Multipart.Next(r, p) = MIME.Done);
+    inner := t
+  END;
+
+  (* Content that lists every candidate of the first three lengths still leaves one free. *)
+  s := "oberon-mime- oberon-mime";
+  FOR i := 0 TO 15 DO s := s + "\r\n--oberon-mime-" + Digit(i) END;
+  FOR i := 0 TO 255 DO s := s + "\r\n--oberon-mime-" + Digit(i DIV 16) + Digit(i MOD 16) END;
+  data := B(s); ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+  p.content := data; ASSERT(Multipart.Add(w, p) = MIME.Ok); ASSERT(Multipart.Finish(w, t, body) = MIME.Ok);
+  ASSERT(t = "multipart/mixed; boundary=oberon-mime-000");
+  ASSERT((Multipart.Open(r, t, body) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Ok) & (p.content = data));
+  ASSERT(Multipart.Next(r, p) = MIME.Done);
+  (* A megabyte of the stem costs a few passes, not one for every occurrence. *)
+  FOR k := 1 TO 8 DO s := s + s END;
+  p.content := B(s); ASSERT(LEN(p.content) > 1000000); ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok);
+  ASSERT(Multipart.Add(w, p) = MIME.Ok); ASSERT(Multipart.Finish(w, t, body) = MIME.Ok)
+END Boundaries;
+
+(* Lines of at most 76 printable characters, tabs included. *)
+PROCEDURE Narrow(data: BYTES): BOOLEAN;
+VAR i, column: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; column := 0; ok := TRUE;
+  WHILE ok & (i < LEN(data)) DO
+    IF data[i] = 13 THEN ok := (i + 1 < LEN(data)) & (data[i + 1] = 10); column := 0; INC(i, 2)
+    ELSE INC(column); ok := (column <= 76) & ((data[i] >= 32) OR (data[i] = 9)) & (data[i] < 127); INC(i)
+    END
+  END
+RETURN ok
+END Narrow;
+
+PROCEDURE Values;
+VAR data, out: BYTES; i: INTEGER; s: STRING;
+BEGIN
+  data := AllBytes(); FOR i := 1 TO 6 DO data := data + data END;
+  ASSERT(MIME.Encode("BASE64", data, out) = MIME.Ok); ASSERT(Narrow(out));
+  ASSERT((MIME.Decode("Base64", out, out, at) = MIME.Ok) & (at = -1) & (out = data));
+  ASSERT(MIME.Encode("quoted-printable", data, out) = MIME.Ok); ASSERT(Narrow(out));
+  ASSERT((MIME.Decode(" Quoted-Printable ", out, out, at) = MIME.Ok) & (out = data));
+  ASSERT((MIME.Decode("8BIT", data, out, at) = MIME.Ok) & (out = data) & (at = -1));
+  ASSERT((MIME.Decode("7bit", B("a"), out, at) = MIME.Ok) & (MIME.Decode("binary", B("a"), out, at) = MIME.Ok));
+  ASSERT((MIME.Decode("", B("b"), out, at) = MIME.Ok) & (out = B("b")));
+  ASSERT((MIME.Decode("x-uue", data, out, at) = MIME.Unsupported) & (out = B("b")) & (at = -1));
+  ASSERT((MIME.Encode("7bit", data, out) = MIME.Unsupported) & (out = B("b")));
+  (* A fault past the first window keeps its absolute position. *)
+  ASSERT(Text.Repeat("abcd", 3000, s));
+  ASSERT((MIME.Decode("base64", B(s + "ab!d"), out, at) = MIME.Syntax) & (at = 12002) & (out = B("b")));
+  ASSERT((MIME.Decode("quoted-printable", B(s + "=zz"), out, at) = MIME.Syntax) & (at = 12000) & (out = B("b")))
+END Values;
+
+PROCEDURE Limits;
+VAR r: Multipart.Reader; p, last: Multipart.Part; limits: Multipart.Limits; body: BYTES; i, status: INTEGER;
+BEGIN
+  body := B("--b\r\n\r\n1\r\n--b\r\nA: 1\r\n\r\n2\r\n--b--");
+  Multipart.Defaults(limits); limits.parts := 2; limits.headerBytes := 8; limits.totalBytes := LEN(body);
+  ASSERT((Multipart.OpenBoundary(r, "b", body) = MIME.Ok) & (Multipart.Limit(r, limits) = MIME.Ok));
+  ASSERT(Multipart.Next(r, p) = MIME.Ok); ASSERT(Multipart.Limit(r, limits) = MIME.InvalidState);
+  ASSERT(Multipart.Next(r, p) = MIME.Ok); ASSERT(Multipart.Next(r, p) = MIME.Done);
+  limits.totalBytes := LEN(body) - 1;
+  ASSERT((Multipart.OpenBoundary(r, "b", body) = MIME.Ok) & (Multipart.Limit(r, limits) = MIME.Ok));
+  ASSERT((Multipart.Next(r, last) = MIME.TooLarge) & (Multipart.ErrorAt(r) = LEN(body) - 1));
+  limits.totalBytes := LEN(body); limits.parts := 1;
+  ASSERT((Multipart.OpenBoundary(r, "b", body) = MIME.Ok) & (Multipart.Limit(r, limits) = MIME.Ok));
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Next(r, p) = MIME.TooLarge) & (p.content = B("1")));
+  limits.parts := 2; limits.headerBytes := 7;
+  ASSERT((Multipart.OpenBoundary(r, "b", body) = MIME.Ok) & (Multipart.Limit(r, limits) = MIME.Ok));
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Next(r, p) = MIME.TooLarge));
+  limits.headerBytes := 1; ASSERT(Multipart.OpenBoundary(r, "b", body) = MIME.Ok);
+  ASSERT(Multipart.Limit(r, limits) = MIME.InvalidRange); ASSERT(Multipart.Next(r, p) = MIME.Ok);
+  (* The default allows 1000 parts and no more. *)
+  body := B(""); FOR i := 1 TO 1001 DO body := body + B("--b\r\n\r\n\r\n") END;
+  ASSERT(Multipart.OpenBoundary(r, "b", body) = MIME.Ok); i := 0;
+  REPEAT status := Multipart.Next(r, p); INC(i) UNTIL status # MIME.Ok;
+  ASSERT((status = MIME.TooLarge) & (i = 1001))
+END Limits;
+
+(* Streaming a content type and headers without copying the body. *)
+PROCEDURE Streams;
+VAR s: Stream.Reader; p: Multipart.Part; src, dst: ARRAY 64 OF BYTE; input: Bytes.Range; count: INTEGER;
+BEGIN
+  ASSERT(Multipart.OpenStream(s, "text/plain") = MIME.NotMultipart);
+  ASSERT(Multipart.OpenStream(s, "multipart/form-data") = MIME.BadBoundary);
+  ASSERT(Multipart.StreamPart(s, p) = MIME.InvalidState);
+  ASSERT(Multipart.OpenStream(s, "multipart/form-data; boundary=\"b\"") = MIME.Ok);
+  src := B("--b\r\nContent-Disposition: form-data; name=\"né\"\r\n\r\nxyz");
+  input.start := 0; input.count := 54;
+  ASSERT(Stream.Next(s, src, input, dst, count) = MIME.Part);
+  ASSERT((Multipart.StreamPart(s, p) = MIME.Ok) & (Multipart.Name(p) = "né") & (LEN(p.content) = 0));
+  ASSERT((Stream.Next(s, src, input, dst, count) = MIME.Data) & (count = 3) & (dst[0] = 120));
+  ASSERT(Stream.Next(s, src, input, dst, count) = MIME.NeedInput)
+END Streams;
+
+PROCEDURE Descriptions;
+VAR i, k: INTEGER;
+BEGIN
+  FOR i := 0 TO 22 DO
+    IF (i <= 5) OR (i >= 10) THEN
+      ASSERT(MIME.Describe(i) # "unknown status"); ASSERT(MIME.Failed(i) = (i >= 10));
+      FOR k := 0 TO i - 1 DO ASSERT(MIME.Describe(i) # MIME.Describe(k)) END
+    END
+  END;
+  ASSERT(MIME.Describe(-1) = "unknown status"); ASSERT(MIME.Describe(23) = "unknown status")
+END Descriptions;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Forms; Injection; Mail; Boundaries; Values; Limits; Streams; Descriptions
+RETURN 0
+END main;
+END Main.

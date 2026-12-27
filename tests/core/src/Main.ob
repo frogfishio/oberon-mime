@@ -1,0 +1,294 @@
+MODULE Main;
+(* The heap-free core: every cut of the input, one-byte windows, every limit. *)
+IMPORT Bytes, S := MIME.Status, Stream := MIME.Stream, T := MIME.Transfer;
+
+TYPE Log = RECORD data: ARRAY 2048 OF BYTE; used: INTEGER END;
+
+PROCEDURE Put(VAR log: Log; b: BYTE);
+BEGIN log.data[log.used] := b; INC(log.used)
+END Put;
+
+PROCEDURE Same(log: Log; wanted: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < log.used) & (i < LEN(wanted)) & (log.data[i] = wanted[i]) DO INC(i) END
+RETURN (i = log.used) & (i = LEN(wanted))
+END Same;
+
+(* Read src cut at `cut`, or in single bytes when cut < 0, through a dst of the given size.
+   Log "[" headers "|" content "]" for each part and "." at the end. The result is the last event. *)
+PROCEDURE Read(VAR r: Stream.Reader; src: ARRAY OF BYTE; cut: INTEGER; VAR dst: ARRAY OF BYTE;
+               VAR log: Log): INTEGER;
+VAR input: Bytes.Range; head: ARRAY 512 OF BYTE; given, step, event, count, i, headers: INTEGER;
+BEGIN
+  log.used := 0; input.start := 0; input.count := 0; given := 0;
+  REPEAT
+    event := Stream.Next(r, src, input, dst, count);
+    ASSERT(Stream.Offset(r) = input.start);
+    IF event = S.Data THEN
+      ASSERT((count > 0) & (count <= LEN(dst)));
+      FOR i := 0 TO count - 1 DO Put(log, dst[i]) END
+    ELSE ASSERT(count = 0)
+    END;
+    IF event = S.Part THEN
+      ASSERT(Stream.CopyHeaders(r, head, headers) = S.Ok);
+      Put(log, 91); FOR i := 0 TO headers - 1 DO Put(log, head[i]) END; Put(log, 124)
+    ELSIF event = S.PartEnd THEN
+      (* Headers stay readable to the end of the part. *)
+      ASSERT(Stream.CopyHeaders(r, head, i) = S.Ok); ASSERT(i = headers);
+      Put(log, 93)
+    ELSIF event = S.Done THEN Put(log, 46)
+    ELSIF event = S.NeedInput THEN
+      ASSERT(input.count = 0);
+      IF given = LEN(src) THEN Stream.Finish(r)
+      ELSE
+        IF cut < 0 THEN step := 1 ELSIF given < cut THEN step := cut ELSE step := LEN(src) - given END;
+        input.count := step; INC(given, step)
+      END
+    END
+  UNTIL (event = S.Done) OR (event >= S.FirstFailure);
+  ASSERT(Stream.Next(r, src, input, dst, count) = event)
+RETURN event
+END Read;
+
+(* However it is cut, the same body gives the same parts, status and position. *)
+PROCEDURE Always(boundary, src, wanted: ARRAY OF BYTE; status, position: INTEGER): BOOLEAN;
+VAR r: Stream.Reader; log: Log; one: ARRAY 1 OF BYTE; three: ARRAY 3 OF BYTE; many: ARRAY 600 OF BYTE;
+    cut: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; cut := -1;
+  WHILE ok & (cut < LEN(src)) DO
+    ASSERT(Stream.Open(r, boundary) = S.Ok);
+    ok := (Read(r, src, cut, one, log) = status) & Same(log, wanted) & (Stream.ErrorAt(r) = position);
+    ASSERT(Stream.Open(r, boundary) = S.Ok);
+    ok := ok & (Read(r, src, cut, three, log) = status) & Same(log, wanted) & (Stream.ErrorAt(r) = position);
+    ASSERT(Stream.Open(r, boundary) = S.Ok);
+    ok := ok & (Read(r, src, cut, many, log) = status) & Same(log, wanted) & (Stream.ErrorAt(r) = position);
+    INC(cut)
+  END
+RETURN ok
+END Always;
+
+PROCEDURE Cuts;
+BEGIN
+  (* Two adjacent parts, one empty, NUL in the content, false delimiters, folded header. *)
+  ASSERT(Always("AaB03x"::bytes,
+    "skip\r\n--AaB03xX\r\n--AaB03x\r\nA: 1\r\n\t2 \r\nB:\r\n\r\nx\0\r\n--AaB03xX\r\r\n--AaB03x--X\r\n\r\n--AaB03x \t\r\n\r\n\r\n--AaB03x\r\n\r\n--AaB03x--\t\r\nepilogue"::bytes,
+    "[A: 1\t2\r\nB: \r\n|x\0\r\n--AaB03xX\r\r\n--AaB03x--X\r\n][|][|]."::bytes, S.Done, -1));
+  ASSERT(Always("b"::bytes, "--b\r\n\r\n--b--"::bytes, "[|]."::bytes, S.Done, -1));
+  ASSERT(Always("b"::bytes, "--b--"::bytes, "."::bytes, S.Done, -1));
+  ASSERT(Always("--"::bytes, "----\r\n\r\n-----\r\n------"::bytes, "[|-----]."::bytes, S.Done, -1));
+  (* An unfinished delimiter at the end is never delivered as content. *)
+  ASSERT(Always("b"::bytes, "--b\r\n\r\nxy\r\n--b"::bytes, "[|xy"::bytes, S.Truncated, 14));
+  ASSERT(Always("b"::bytes, "--b\r\nA: 1\nB: 2"::bytes, ""::bytes, S.Syntax, 9));
+  ASSERT(Always("b"::bytes, ""::bytes, ""::bytes, S.Truncated, 0))
+END Cuts;
+
+PROCEDURE Feed(VAR r: Stream.Reader; src: ARRAY OF BYTE): INTEGER;
+VAR dst: ARRAY 64 OF BYTE; input: Bytes.Range; event, count: INTEGER;
+BEGIN
+  input.start := 0; input.count := LEN(src);
+  REPEAT event := Stream.Next(r, src, input, dst, count)
+  UNTIL (event = S.NeedInput) OR (event = S.Done) OR (event >= S.FirstFailure)
+RETURN event
+END Feed;
+
+PROCEDURE Limits;
+VAR r, other: Stream.Reader; limits: Stream.Limits; range: Bytes.Range; dst: ARRAY 4 OF BYTE;
+    pad: ARRAY Stream.MaxPadding OF BYTE; long: ARRAY 71 OF BYTE; i, count: INTEGER;
+
+  PROCEDURE Open;
+  BEGIN ASSERT(Stream.Open(r, "b"::bytes) = S.Ok); ASSERT(Stream.Limit(r, limits) = S.Ok)
+  END Open;
+
+BEGIN
+  count := 77; range.start := 0; range.count := 1;
+  ASSERT((Stream.Next(r, "x"::bytes, range, dst, count) = S.InvalidState) & (count = 77) & (range.count = 1));
+  ASSERT(Stream.ErrorAt(r) = -1); ASSERT(Stream.Limit(r, limits) = S.InvalidState);
+  ASSERT(Stream.Header(r, "a"::bytes, dst, count) = S.InvalidState);
+  ASSERT((Stream.CopyHeaders(r, dst, count) = S.InvalidState) & (count = 77));
+
+  (* RFC 2046, 5.1.1 boundary grammar. *)
+  FOR i := 0 TO 70 DO long[i] := 97 END;
+  ASSERT(Stream.OpenPrefix(r, long, 71) = S.BadBoundary); ASSERT(Stream.OpenPrefix(r, long, 0) = S.BadBoundary);
+  ASSERT(Stream.OpenPrefix(r, long, 72) = S.BadBoundary); ASSERT(Stream.OpenPrefix(r, long, 70) = S.Ok);
+  ASSERT(Stream.Open(r, "0aZ'()+_,-./:=? x"::bytes) = S.Ok);
+  ASSERT(Stream.Open(r, "a "::bytes) = S.BadBoundary); ASSERT(Stream.Open(r, "a*b"::bytes) = S.BadBoundary);
+  ASSERT(Stream.Open(r, "a\r"::bytes) = S.BadBoundary); ASSERT(Stream.Open(r, "\"a"::bytes) = S.BadBoundary);
+
+  Stream.Defaults(limits);
+  ASSERT((limits.parts = 1000) & (limits.headerBytes = 16384) & (limits.totalBytes = 1073741824));
+  limits.parts := -1; ASSERT(Stream.Limit(r, limits) = S.InvalidRange); limits.parts := 1;
+  limits.headerBytes := 1; ASSERT(Stream.Limit(r, limits) = S.InvalidRange);
+  limits.headerBytes := Stream.MaxHeaderBytes + 1; ASSERT(Stream.Limit(r, limits) = S.InvalidRange);
+  limits.headerBytes := 8; limits.totalBytes := -1; ASSERT(Stream.Limit(r, limits) = S.InvalidRange);
+  limits.totalBytes := 100;
+
+  (* Parts. *)
+  Open; ASSERT(Feed(r, "--b\r\n\r\nx\r\n--b--\r\n"::bytes) = S.Done);
+  Open; ASSERT(Feed(r, "--b\r\n\r\nx\r\n--b\r\n"::bytes) = S.TooLarge); ASSERT(Stream.ErrorAt(r) = 15);
+  (* Header bytes, the blank line included. *)
+  Open; ASSERT(Feed(r, "--b\r\nA:12\r\n\r\n"::bytes) = S.NeedInput);
+  Open; ASSERT(Feed(r, "--b\r\nA:123\r\n\r\n"::bytes) = S.TooLarge); ASSERT(Stream.ErrorAt(r) = 13);
+  (* Number of headers. *)
+  ASSERT(Stream.Open(r, "b"::bytes) = S.Ok); ASSERT(Feed(r, "--b\r\n"::bytes) = S.NeedInput);
+  FOR i := 1 TO Stream.MaxHeaders DO ASSERT(Feed(r, "A:\r\n"::bytes) = S.NeedInput) END; other := r;
+  ASSERT(Feed(r, " folded\r\n\r\n"::bytes) = S.NeedInput);
+  ASSERT(Feed(other, "B:\r\n"::bytes) = S.TooLarge); ASSERT(Stream.ErrorAt(other) = 5 + 4 * 128);
+  (* All bytes. *)
+  limits.totalBytes := 12;
+  Open; ASSERT(Feed(r, "--b\r\n\r\n--b--"::bytes) = S.NeedInput); Stream.Finish(r); ASSERT(Feed(r, ""::bytes) = S.Done);
+  Open; ASSERT(Feed(r, "--b\r\n\r\n--b--\r\n"::bytes) = S.TooLarge); ASSERT(Stream.ErrorAt(r) = 12);
+  Open; ASSERT(Stream.Limit(r, limits) = S.Ok); ASSERT(Feed(r, "-"::bytes) = S.NeedInput);
+  ASSERT(Stream.Limit(r, limits) = S.InvalidState);
+  (* Padding after a boundary. *)
+  FOR i := 0 TO LEN(pad) - 1 DO pad[i] := 32 END;
+  ASSERT(Stream.Open(r, "b"::bytes) = S.Ok); ASSERT(Feed(r, "--b"::bytes) = S.NeedInput);
+  ASSERT(Feed(r, pad) = S.NeedInput); other := r;
+  ASSERT(Feed(r, "\r\n"::bytes) = S.NeedInput); ASSERT(Stream.HeaderStart(r) = 3 + 256 + 2);
+  ASSERT(Feed(other, " "::bytes) = S.TooLarge); ASSERT(Stream.ErrorAt(other) = 3 + 256);
+
+  (* A bad range changes nothing and the reader goes on. *)
+  range.start := 1; range.count := 1; count := 77; dst[0] := 5;
+  ASSERT((Stream.Next(r, "x"::bytes, range, dst, count) = S.InvalidRange) & (count = 77) & (dst[0] = 5));
+  range.start := -1; ASSERT(Stream.Next(r, "x"::bytes, range, dst, count) = S.InvalidRange);
+  ASSERT(Feed(r, "\r\nx\r\n--b--\r\n"::bytes) = S.Done);
+  (* Reuse after failure. *)
+  ASSERT(Stream.Open(other, "b"::bytes) = S.Ok); ASSERT(Stream.ErrorAt(other) = -1);
+  ASSERT(Feed(other, "--b\r\n\r\n--b--\r\n"::bytes) = S.Done)
+END Limits;
+
+PROCEDURE Headers;
+VAR r: Stream.Reader; range: Bytes.Range; dst: ARRAY 40 OF BYTE; two: ARRAY 2 OF BYTE; count: INTEGER;
+
+  PROCEDURE Has(name, value: ARRAY OF BYTE): BOOLEAN;
+  VAR i: INTEGER;
+  BEGIN
+    ASSERT(Stream.Header(r, name, dst, count) = S.Ok); i := 0;
+    WHILE (i < count) & (i < LEN(value)) & (dst[i] = value[i]) DO INC(i) END
+  RETURN (i = count) & (i = LEN(value))
+  END Has;
+
+BEGIN
+  ASSERT(Stream.Open(r, "b"::bytes) = S.Ok);
+  ASSERT(Stream.Header(r, "a"::bytes, dst, count) = S.InvalidState);
+  range.start := 0; range.count := 48;
+  ASSERT(Stream.Next(r, "--b\r\nAb:  x\r\n y\t \r\nEmpty:\r\nab: 2\r\n\r\ncontent and more"::bytes, range, dst, count) = S.Part);
+  ASSERT(Has("aB"::bytes, "x y"::bytes)); ASSERT(Has("empty"::bytes, ""::bytes));
+  count := 9; two[0] := 7;
+  ASSERT((Stream.Header(r, "ab"::bytes, two, count) = S.NoSpace) & (count = 9) & (two[0] = 7));
+  ASSERT((Stream.Header(r, "a"::bytes, dst, count) = S.Missing) & (count = 9));
+  ASSERT((Stream.CopyHeaders(r, two, count) = S.NoSpace) & (count = 9) & (two[0] = 7))
+END Headers;
+
+(* ---- Transfer encodings ---- *)
+
+PROCEDURE Convert(VAR c: T.Codec; src: ARRAY OF BYTE; cut: INTEGER; VAR dst: ARRAY OF BYTE; VAR log: Log): INTEGER;
+VAR input: Bytes.Range; given, step, event, count, i: INTEGER;
+BEGIN
+  log.used := 0; input.start := 0; input.count := 0; given := 0;
+  REPEAT
+    event := T.Next(c, src, input, dst, count);
+    IF event = S.Data THEN FOR i := 0 TO count - 1 DO Put(log, dst[i]) END
+    ELSE ASSERT(count = 0)
+    END;
+    IF event = S.NeedInput THEN
+      ASSERT(input.count = 0);
+      IF given = LEN(src) THEN T.Finish(c)
+      ELSE
+        IF cut < 0 THEN step := 1 ELSIF given < cut THEN step := cut ELSE step := LEN(src) - given END;
+        input.count := step; INC(given, step)
+      END
+    END
+  UNTIL (event = S.Done) OR (event >= S.FirstFailure);
+  ASSERT(T.Next(c, src, input, dst, count) = event)
+RETURN event
+END Convert;
+
+PROCEDURE Decodes(kind: INTEGER; src, wanted: ARRAY OF BYTE; status, position: INTEGER): BOOLEAN;
+VAR c: T.Codec; log: Log; one: ARRAY 1 OF BYTE; many: ARRAY 200 OF BYTE; cut: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; cut := -1;
+  WHILE ok & (cut < LEN(src)) DO
+    ASSERT(T.OpenDecoder(c, kind) = S.Ok);
+    ok := (Convert(c, src, cut, one, log) = status) & Same(log, wanted) & (T.ErrorAt(c) = position);
+    ASSERT(T.OpenDecoder(c, kind) = S.Ok);
+    ok := ok & (Convert(c, src, cut, many, log) = status) & Same(log, wanted) & (T.ErrorAt(c) = position);
+    INC(cut)
+  END
+RETURN ok
+END Decodes;
+
+PROCEDURE Encodes(kind: INTEGER; src, wanted: ARRAY OF BYTE): BOOLEAN;
+VAR c: T.Codec; log: Log; one: ARRAY 1 OF BYTE; many: ARRAY 200 OF BYTE; cut: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; cut := -1;
+  WHILE ok & (cut < LEN(src)) DO
+    ASSERT(T.OpenEncoder(c, kind) = S.Ok);
+    ok := (Convert(c, src, cut, one, log) = S.Done) & Same(log, wanted);
+    ASSERT(T.OpenEncoder(c, kind) = S.Ok);
+    ok := ok & (Convert(c, src, cut, many, log) = S.Done) & Same(log, wanted);
+    INC(cut)
+  END
+RETURN ok
+END Encodes;
+
+PROCEDURE Transfers;
+CONST Q = T.QuotedPrintable; B = T.Base64;
+VAR c: T.Codec; range: Bytes.Range; dst: ARRAY 2 OF BYTE; blanks: ARRAY T.MaxBlanks OF BYTE; i, count: INTEGER;
+BEGIN
+  ASSERT(T.OpenDecoder(c, 3) = S.Unsupported); ASSERT(T.OpenEncoder(c, -1) = S.Unsupported);
+  range.start := 0; range.count := 1; count := 77;
+  ASSERT((T.Next(c, "x"::bytes, range, dst, count) = S.InvalidState) & (T.ErrorAt(c) = -1));
+  ASSERT(T.OpenDecoder(c, Q) = S.Ok); range.count := 2;
+  ASSERT((T.Next(c, "x"::bytes, range, dst, count) = S.InvalidRange) & (count = 77));
+
+  (* RFC 2045, 6.7, the example of soft line breaks. *)
+  ASSERT(Decodes(Q, "Now's the time =\r\nfor all folk to come=\r\n to the aid of their country."::bytes,
+    "Now's the time for all folk to come to the aid of their country."::bytes, S.Done, -1));
+  (* RFC 2045, 6.7, rules 1 to 5: escapes, blanks at a line end, breaks. *)
+  ASSERT(Decodes(Q, "=3D=0c a \t\r\nb \tc= \t\r\nd=\ne \n \t"::bytes, "=\u{c} a\r\nb \tcde\n"::bytes, S.Done, -1));
+  ASSERT(Decodes(Q, "=C3=a9"::bytes, "é"::bytes, S.Done, -1)); ASSERT(Decodes(Q, ""::bytes, ""::bytes, S.Done, -1));
+  ASSERT(Decodes(Q, "ab=4"::bytes, "ab"::bytes, S.Truncated, 4)); ASSERT(Decodes(Q, "ab="::bytes, "ab"::bytes, S.Done, -1));
+  ASSERT(Decodes(Q, "ab= \t"::bytes, "ab"::bytes, S.Done, -1)); ASSERT(Decodes(Q, "ab\r"::bytes, "ab"::bytes, S.Truncated, 3));
+  ASSERT(Decodes(Q, "ab=\r"::bytes, "ab"::bytes, S.Truncated, 4));
+  ASSERT(Decodes(Q, "ab=4x"::bytes, "ab"::bytes, S.Syntax, 2)); ASSERT(Decodes(Q, "ab=x4"::bytes, "ab"::bytes, S.Syntax, 2));
+  ASSERT(Decodes(Q, "ab= x"::bytes, "ab"::bytes, S.Syntax, 2)); ASSERT(Decodes(Q, "ab=\rx"::bytes, "ab"::bytes, S.Syntax, 3));
+  ASSERT(Decodes(Q, "ab\rx"::bytes, "ab"::bytes, S.Syntax, 2)); ASSERT(Decodes(Q, "ab\0"::bytes, "ab"::bytes, S.Syntax, 2));
+  ASSERT(Decodes(Q, "a\u{7f}"::bytes, "a"::bytes, S.Syntax, 1)); ASSERT(Decodes(Q, "é"::bytes, ""::bytes, S.Syntax, 0));
+
+  FOR i := 0 TO LEN(blanks) - 1 DO blanks[i] := 32 END;
+  ASSERT(T.OpenDecoder(c, Q) = S.Ok); range.start := 0; range.count := LEN(blanks);
+  ASSERT(T.Next(c, blanks, range, dst, count) = S.NeedInput); range.start := 0; range.count := 1;
+  ASSERT((T.Next(c, " "::bytes, range, dst, count) = S.TooLarge) & (T.ErrorAt(c) = T.MaxBlanks) & (range.count = 1));
+  ASSERT(T.OpenDecoder(c, Q) = S.Ok); range.start := 0; range.count := LEN(blanks);
+  ASSERT(T.Next(c, blanks, range, dst, count) = S.NeedInput); range.start := 0; range.count := 1; i := 0;
+  WHILE T.Next(c, "x"::bytes, range, dst, count) = S.Data DO INC(i, count) END;
+  ASSERT(i = T.MaxBlanks + 1);
+
+  ASSERT(Encodes(Q, "a=b \r\n\t\r\nc \rd\ne \té \t"::bytes, "a=3Db=20\r\n=09\r\nc =0Dd=0Ae \t=C3=A9 =09"::bytes));
+  ASSERT(Encodes(Q, " \r"::bytes, " =0D"::bytes)); ASSERT(Encodes(Q, ""::bytes, ""::bytes));
+  ASSERT(Encodes(Q, "\r\r\n"::bytes, "=0D\r\n"::bytes));
+  (* 75 characters and a soft break fill a line of 76. An escape is never split. *)
+  ASSERT(Encodes(Q, "0123456789012345678901234567890123456789012345678901234567890123456789012345"::bytes,
+    "012345678901234567890123456789012345678901234567890123456789012345678901234=\r\n5"::bytes));
+  ASSERT(Encodes(Q, "0123456789012345678901234567890123456789012345678901234567890123456789012=="::bytes,
+    "0123456789012345678901234567890123456789012345678901234567890123456789012=\r\n=3D=3D"::bytes));
+
+  (* RFC 4648, 10. *)
+  ASSERT(Decodes(B, "Zm9vYmE="::bytes, "fooba"::bytes, S.Done, -1));
+  ASSERT(Decodes(B, " Zm9v\r\nYm\tE\n=\r\n"::bytes, "fooba"::bytes, S.Done, -1));
+  ASSERT(Encodes(B, "foobar"::bytes, "Zm9vYmFy"::bytes)); ASSERT(Encodes(B, "foob"::bytes, "Zm9vYg=="::bytes));
+  ASSERT(Encodes(B, ""::bytes, ""::bytes));
+  ASSERT(Decodes(B, "Zm9vYg="::bytes, "foo"::bytes, S.Truncated, 7)); ASSERT(Decodes(B, "Zm9vY"::bytes, "foo"::bytes, S.Truncated, 5));
+  ASSERT(Decodes(B, "Zm9v\r\nY*=="::bytes, "foo"::bytes, S.Syntax, 7)); ASSERT(Decodes(B, "Zg==\r\nZg=="::bytes, "f"::bytes, S.Syntax, 6));
+  ASSERT(Decodes(B, "Zh=="::bytes, ""::bytes, S.Syntax, 1)); ASSERT(Decodes(B, "Z\r\n==="::bytes, ""::bytes, S.Syntax, 3));
+  ASSERT(Decodes(T.Identity, "a\0\r"::bytes, "a\0\r"::bytes, S.Done, -1))
+END Transfers;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Cuts; Limits; Headers; Transfers
+RETURN 0
+END main;
+END Main.

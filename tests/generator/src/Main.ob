@@ -1,0 +1,299 @@
+MODULE Main;
+(* Write tests/oracle/src/Main.ob to standard output:  generator [SEED]
+   Every expected value is known without the library: the bodies, headers and encodings are
+   written here from the values, and Model decides about Soup, random runs of delimiter
+   fragments. *)
+IMPORT C := Chars, M := Mail, Model, T := Twister, P := Process, Out := IO.Console, Text;
+
+CONST
+  DefaultSeed = 20462045; Soups = 500; Cases = 1080; PerGroup = 60;
+  Head = """
+PROCEDURE Raw(s: STRING): BYTES;
+VAR a: ARRAY 8192 OF BYTE; i: INTEGER; data: BYTES;
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO a[i] := ORD(s[i]) END;
+  ASSERT(Managed.Freeze(a, LEN(s), data) = Managed.Ok)
+RETURN data
+END Raw;
+
+(* Everything the reader says about a body, headers first, in the generator's notation. *)
+PROCEDURE Told(VAR r: Multipart.Reader; decode: BOOLEAN): BYTES;
+VAR p: Multipart.Part; said, data: BYTES; n, v: STRING; status, i, at: INTEGER;
+BEGIN
+  status := Multipart.Next(r, p);
+  WHILE status = MIME.Ok DO
+    said := said + Raw("["); i := 0;
+    WHILE Multipart.HeaderAt(p, i, n, v) DO said := said + Raw(n + "=" + v + "\n"); INC(i) END;
+    data := p.content; IF decode THEN ASSERT(Multipart.Decode(p, data, at) = MIME.Ok) END;
+    said := said + Raw("|") + data + Raw("]");
+    status := Multipart.Next(r, p)
+  END
+RETURN said + Raw(Text.FromInt(status))
+END Told;
+
+PROCEDURE Soup(body, wanted: STRING): BOOLEAN;
+VAR r: Multipart.Reader;
+BEGIN ASSERT(Multipart.OpenBoundary(r, "b", Raw(body)) = MIME.Ok)
+RETURN Told(r, FALSE) = Raw(wanted)
+END Soup;
+
+PROCEDURE Message(contentType, body, wanted: STRING): BOOLEAN;
+VAR r: Multipart.Reader;
+BEGIN
+  (* These parts have no form-data disposition, so do not read them as a form. *)
+  ASSERT(Text.Replace(contentType, "form-data", "mixed", contentType));
+  ASSERT(Multipart.Open(r, contentType, Raw(body)) = MIME.Ok)
+RETURN Told(r, TRUE) = Raw(wanted)
+END Message;
+
+PROCEDURE Type(text, wanted: STRING): BOOLEAN;
+VAR m, again: MIME.Media; said, n, v: STRING; i, at: INTEGER;
+BEGIN
+  ASSERT(MIME.ParseType(text, m, at) = MIME.Ok);
+  ASSERT(MIME.ParseType(MIME.FormatType(m), again, at) = MIME.Ok);
+  said := MIME.TypeName(again); i := 0;
+  WHILE MIME.ParameterAt(again, i, n, v) DO said := said + "\n" + n + "=" + v; INC(i) END
+RETURN said = wanted
+END Type;
+
+PROCEDURE Filename(text, wanted: STRING): BOOLEAN;
+VAR d, again: MIME.Disposition; s: STRING; at: INTEGER;
+BEGIN
+  ASSERT(MIME.ParseDisposition(text, d, at) = MIME.Ok);
+  ASSERT((MIME.FormatDisposition(d, s) = MIME.Ok) & (MIME.ParseDisposition(s, again, at) = MIME.Ok))
+RETURN (d.filename = wanted) & (again.filename = wanted)
+END Filename;
+
+PROCEDURE Decode(encoding, text, wanted: STRING): BOOLEAN;
+VAR data, again: BYTES; at: INTEGER;
+BEGIN
+  ASSERT(MIME.Decode(encoding, Raw(text), data, at) = MIME.Ok);
+  ASSERT((MIME.Encode(encoding, data, again) = MIME.Ok) & (MIME.Decode(encoding, again, again, at) = MIME.Ok))
+RETURN (data = Raw(wanted)) & (again = data)
+END Decode;
+"""::raw;
+
+VAR rnd: T.State; line: ARRAY Cases OF STRING; lines: INTEGER;
+
+PROCEDURE Pick(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+PROCEDURE Letter(from: STRING): STRING;
+BEGIN RETURN STR(from[Pick(LEN(from))])
+END Letter;
+
+PROCEDURE Add(call: STRING);
+BEGIN line[lines] := "  ASSERT(" + call + "));"; INC(lines)
+END Add;
+
+(* ---- runs of delimiter fragments ---- *)
+
+PROCEDURE Fragment(): STRING;
+VAR s: STRING;
+BEGIN
+  CASE Pick(20) OF
+    0: s := "--b" | 1: s := "--b" | 2: s := "--" | 3: s := "-" | 4: s := "b" | 5: s := "\r\n" | 6: s := "\r\n" | 7: s := "\r"
+  | 8: s := "\n" | 9: s := " " | 10: s := "\t" | 11: s := "x" | 12: s := "A: 1" | 13: s := ":" | 14: s := "\0\u{ff}"
+  | 15: s := "\r\n--b\r\n" | 16: s := "\r\n--b\r\n\r\n" | 17: s := "\r\n--b\r\nA: 1\r\n\r\n" | 18: s := "\r\n--b--" | 19: s := "\r\n--b--\r\n"
+  END
+RETURN s
+END Fragment;
+
+PROCEDURE Soup(): STRING;
+VAR s: STRING; i, count: INTEGER;
+BEGIN
+  CASE Pick(3) OF 0: s := "" | 1: s := "--b\r\n\r\n" | 2: s := "--b\r\nB: 2\r\n" END;
+  count := Pick(14); FOR i := 1 TO count DO s := s + Fragment() END;
+  CASE Pick(3) OF 0: | 1: s := s + "\r\n--b--" | 2: s := s + "\r\n--b-- \r\nx" END
+RETURN s
+END Soup;
+
+PROCEDURE OnlyCRLF(s: STRING): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF s[i] = 0DX THEN ok := ok & (C.At(s, i + 1) = 10) ELSIF s[i] = 0AX THEN ok := ok & (C.At(s, i - 1) = 13) END
+  END
+RETURN ok
+END OnlyCRLF;
+
+(* judged counts the soups that are well formed and have only CRLF line ends. *)
+PROCEDURE AddSoups(VAR judged: INTEGER);
+VAR body, want: STRING; seen: ARRAY Soups OF STRING; count, i: INTEGER;
+BEGIN
+  count := 0;
+  WHILE count < Soups DO
+    body := Soup(); i := 0; WHILE (i < count) & (seen[i] # body) DO INC(i) END;
+    IF i = count THEN
+      seen[count] := body; INC(count); want := Model.Read("b", body);
+      IF Text.EndsWith(want, "]1") & OnlyCRLF(body) THEN INC(judged) END;
+      Add("Soup(" + C.Literal(body) + ", " + C.Literal(want))
+    END
+  END
+END AddSoups;
+
+(* ---- whole messages ---- *)
+
+(* A header of many words, folded at blanks to lines of at most 60. Words that fit on one line
+   of their own go there together. *)
+PROCEDURE Fold(name, words: STRING): STRING;
+VAR s, word, rest: STRING; used: INTEGER;
+BEGIN
+  s := name + ":"; used := LEN(s); rest := words;
+  IF (used + 1 + LEN(words) > 60) & (1 + LEN(words) <= 60) THEN s := s + "\r\n"; used := 0 END;
+  WHILE LEN(rest) > 0 DO
+    IF ~Text.Cut(rest, " ", word, rest) THEN word := rest; rest := "" END;
+    IF used + 1 + LEN(word) > 60 THEN s := s + "\r\n"; used := 0 END;
+    s := s + " " + word; INC(used, 1 + LEN(word))
+  END
+RETURN s + "\r\n"
+END Fold;
+
+PROCEDURE Data(count: INTEGER; edges: STRING): STRING;
+VAR s: STRING; i, byte, which: INTEGER;
+BEGIN
+  s := "";
+  FOR i := 1 TO count DO
+    byte := Pick(256); which := Pick(LEN(edges) + 1);
+    IF which > 0 THEN byte := ORD(edges[which - 1]) END; s := s + C.Of(byte)
+  END
+RETURN s
+END Data;
+
+PROCEDURE Power(size: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN x := 1; WHILE size > 0 DO x := x * 10; DEC(size) END
+RETURN x
+END Power;
+
+PROCEDURE AddMessage;
+CONST Allowed = "abcXYZ019'()+_,-./:=?";
+VAR kind, boundary, words, data, body, want, type: STRING; i, k, n, parts, size: INTEGER;
+BEGIN
+  CASE Pick(3) OF 0: kind := "mixed" | 1: kind := "form-data" | 2: kind := "alternative" END;
+  n := T.Range(rnd, 1, 71); boundary := ""; FOR i := 1 TO n DO boundary := boundary + Letter(Allowed) END;
+  body := ""; want := ""; parts := T.Range(rnd, 1, 5);
+  FOR k := 1 TO parts DO
+    n := T.Range(rnd, 1, 25); words := "";
+    FOR i := 1 TO n DO
+      size := T.Range(rnd, 1, 9); IF i > 1 THEN words := words + " " END;
+      words := words + "w" + Text.FromInt(Pick(Power(size)))
+    END;
+    data := Data(Pick(60), "\r\n-");
+    body := body + "--" + boundary + "\r\nContent-Type: application/octet-stream\r\n" + Fold("X-Long", words);
+    want := want + "[Content-Type=application/octet-stream\nX-Long=" + words + "\n";
+    CASE Pick(3) OF
+      0: body := body + "Content-Transfer-Encoding: base64\r\n\r\n" + M.Base64(data, 60);
+         want := want + "Content-Transfer-Encoding=base64\n"
+    | 1: body := body + "Content-Transfer-Encoding: quoted-printable\r\n\r\n" + M.QuotedPrintable(data);
+         want := want + "Content-Transfer-Encoding=quoted-printable\n"
+    | 2: n := Pick(5); data := "";
+         FOR i := 1 TO n DO IF i > 1 THEN data := data + "\r\n" END; data := data + "line " + Text.FromInt(Pick(99)) END;
+         body := body + "\r\n" + data
+    END;
+    want := want + "|" + data + "]"; body := body + "\r\n"
+  END;
+  body := body + "--" + boundary + "--\r\n";
+  IF T.Fraction(rnd) < 0.5 THEN body := "preamble\r\n--\r\n" + body END;
+  IF T.Fraction(rnd) < 0.5 THEN body := body + "epilogue\r\n--" END;
+  type := M.Parameter("multipart/" + kind, "boundary", boundary, LEN("Content-Type: "), 60);
+  Add("Message(" + C.Literal(type) + ", " + C.Literal(body) + ", " + C.Literal(want + "1"))
+END AddMessage;
+
+(* ---- media types ---- *)
+
+PROCEDURE AddType;
+VAR pool, name: ARRAY 6 OF STRING; text, want, value, raw, bit: STRING; i, j, k, n, count: INTEGER;
+BEGIN
+  pool[0] := "charset"; pool[1] := "name"; pool[2] := "x-y"; pool[3] := "format"; pool[4] := "q"; pool[5] := "boundary";
+  count := Pick(5); FOR i := 0 TO count - 1 DO j := Pick(6 - i); name[i] := pool[j]; pool[j] := pool[5 - i] END;
+  CASE Pick(3) OF 0: text := "Text/Plain" | 1: text := "image/svg+xml" | 2: text := "multipart/mixed" END;
+  want := Text.LowerASCII(text);
+  FOR i := 0 TO count - 1 DO
+    value := "";
+    (* RFC 2045 also allows % * ' in a bare value. tests/src covers those. *)
+    IF T.Fraction(rnd) < 0.5 THEN
+      n := T.Range(rnd, 1, 12); FOR k := 1 TO n DO value := value + Letter("abcXYZ019!#$&+-.^_`{|}~") END; raw := value
+    ELSE
+      n := T.Range(rnd, 1, 12); raw := "\"";
+      FOR k := 1 TO n DO
+        CASE Pick(14) OF
+          0: bit := "a" | 1: bit := "B" | 2: bit := "7" | 3: bit := " x" | 4: bit := ";" | 5: bit := "=" | 6: bit := "," | 7: bit := "/"
+        | 8: bit := "(" | 9: bit := ")" | 10: bit := "<" | 11: bit := "@" | 12: bit := "\"" | 13: bit := "\\"
+        END;
+        value := value + bit; IF (bit = "\"") OR (bit = "\\") THEN raw := raw + "\\" END; raw := raw + bit
+      END;
+      raw := raw + "\""
+    END;
+    CASE Pick(4) OF 0: text := text + ";" | 1: text := text + "; " | 2: text := text + " ; " | 3: text := text + ";\t" END;
+    IF Pick(2) = 0 THEN text := text + name[i] ELSE text := text + Text.UpperASCII(name[i]) END;
+    text := text + "=" + raw; want := want + "\n" + name[i] + "=" + value
+  END;
+  Add("Type(" + C.Literal(text) + ", " + C.Literal(want))
+END AddType;
+
+(* ---- file names ---- *)
+
+PROCEDURE AddFilename;
+VAR name, bit: STRING; i, n: INTEGER;
+BEGIN
+  REPEAT
+    n := 12; IF T.Fraction(rnd) < 0.4 THEN n := 60 END; n := T.Range(rnd, 1, n); name := "";
+    FOR i := 1 TO n DO
+      CASE Pick(12) OF
+        0: bit := "a" | 1: bit := "B" | 2: bit := "7" | 3: bit := " x" | 4: bit := ";" | 5: bit := "'" | 6: bit := "%" | 7: bit := "\u{20ac}"
+      | 8: bit := "\u{e9}" | 9: bit := "\u{1f600}" | 10: bit := "*" | 11: bit := "."
+      END;
+      name := name + bit
+    END
+  UNTIL name[0] # " ";      (* mail programs drop a leading blank *)
+  Add("Filename(" + C.Literal(M.Parameter("attachment", "filename", name, LEN("Content-Disposition: "), 78)) + ", " + C.Literal(name))
+END AddFilename;
+
+(* ---- transfer encodings ---- *)
+
+PROCEDURE AddDecode(i: INTEGER);
+VAR all, data, encoded: STRING; k: INTEGER;
+BEGIN
+  all := Data(Pick(120), " \t\r\n=a"); data := all;
+  IF ~ODD(i) THEN    (* a text without line ends *)
+    data := ""; FOR k := 0 TO LEN(all) - 1 DO IF (all[k] # 0DX) & (all[k] # 0AX) THEN data := data + C.Of(ORD(all[k])) END END
+  END;
+  Add("Decode(\"quoted-printable\", " + C.Literal(M.QuotedPrintable(data)) + ", " + C.Literal(data));
+  encoded := M.Base64(data, 57); IF LEN(data) > 0 THEN encoded := encoded + "\r\n" END;
+  Add("Decode(\"base64\", " + C.Literal(encoded) + ", " + C.Literal(data))
+END AddDecode;
+
+(* ---- the program ---- *)
+
+PROCEDURE Line(s: STRING);
+BEGIN ASSERT(Out.PrintLine(s) = 0)
+END Line;
+
+PROCEDURE main(): INTEGER;
+VAR i, seed, at, judged: INTEGER; text, calls: STRING;
+BEGIN
+  seed := DefaultSeed; IF P.ArgumentCount() > 0 THEN ASSERT((P.Argument(0, text) = P.Ok) & (Text.ParseInt(text, seed, at) = 0)) END;
+  T.Seed(rnd, seed); AddSoups(judged);
+  FOR i := 1 TO 80 DO AddMessage END; FOR i := 1 TO 120 DO AddType END; FOR i := 1 TO 80 DO AddFilename END;
+  FOR i := 0 TO 149 DO AddDecode(i) END; ASSERT(lines = Cases);
+  Line("MODULE Main;");
+  Line("(* Generated by tests/generator, which says where the expected values come from. Do not edit.");
+  Line("   Characters 0 to 255 of a literal stand for bytes, except in Type and Filename.");
+  Line("   " + Text.FromInt(judged) + " of the Soup cases are well formed, with only CRLF line ends. *)");
+  Line("IMPORT Bytes, Managed := Bytes.Managed, MIME, Multipart := MIME.Multipart, Text;"); Line("");
+  Line(Head); Line(""); calls := "";
+  FOR i := 0 TO lines - 1 DO
+    IF i MOD PerGroup = 0 THEN
+      Line("PROCEDURE Group" + Text.FromInt(i DIV PerGroup) + ";"); Line("BEGIN");
+      IF i > 0 THEN calls := calls + "; " END; calls := calls + "Group" + Text.FromInt(i DIV PerGroup)
+    END;
+    Line(line[i]);
+    IF i MOD PerGroup = PerGroup - 1 THEN Line("END Group" + Text.FromInt(i DIV PerGroup) + ";"); Line("") END
+  END;
+  Line("PROCEDURE main(): INTEGER;"); Line("BEGIN"); Line("  " + calls); Line("RETURN 0"); Line("END main;"); Line("END Main.")
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,284 @@
+(** Text in the headers of a message: encoded words (RFC 2047) such as `=?utf-8?Q?caf=C3=A9?=`, and long headers over
+    several lines. Subject, From and the like need it. The headers of a part in a body are read by MIME.Multipart. *)
+MODULE MIME.Header;
+IMPORT Bytes, Text, B64 := Encoding.Base64, MIME, S := MIME.Status, Charset := MIME.Charset;
+
+CONST
+  Width = 76;       (* RFC 2047 allows no longer line with an encoded word in it. *) (* LIMITS.md#header-lines *)
+  MaxLine = 998;    (* RFC 5322 allows no longer line at all, without its line end. *) (* LIMITS.md#header-lines *)
+  Neat = 60;        (* A longer run without a blank is encoded, because it cannot be folded. *) (* LIMITS.md#encoded-words *)
+  WordBytes = 45;   (* 60 characters in Base64, and 72 with the frame. *) (* LIMITS.md#encoded-words *)
+
+(* ---- Characters ---- *)
+
+PROCEDURE Blank(c: CHAR): BOOLEAN;
+RETURN (c = " ") OR (c = "\t")
+END Blank;
+
+PROCEDURE Slice(s: STRING; start, stop: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, start, stop - start, part))
+RETURN part
+END Slice;
+
+(* The letters, digits and signs of atext in RFC 5322. *)
+PROCEDURE Atom(c: CHAR): BOOLEAN;
+RETURN (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z") OR (c >= "0") & (c <= "9") OR Text.Contains("!#$%&'*+-/=?^_`{|}~", STR(c))
+END Atom;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Digit(c: CHAR): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (c >= "0") & (c <= "9") THEN n := ORD(c) - 48
+  ELSIF (c >= "A") & (c <= "F") THEN n := ORD(c) - 55
+  ELSIF (c >= "a") & (c <= "f") THEN n := ORD(c) - 87
+  ELSE n := -1 END
+RETURN n
+END Digit;
+
+PROCEDURE One(b: BYTE): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := b
+RETURN BYTES(one)
+END One;
+
+(* The Q encoding: "_" is a blank, and =E9 a byte. *)
+PROCEDURE Quoted(s: STRING; VAR data: BYTES): BOOLEAN;
+VAR i, high, low: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    IF s[i] = "_" THEN data := data + One(32); INC(i)
+    ELSIF s[i] # "=" THEN data := data + One(ORD(s[i])); INC(i)
+    ELSIF i + 2 >= LEN(s) THEN ok := FALSE
+    ELSE
+      high := Digit(s[i + 1]); low := Digit(s[i + 2]); ok := (high >= 0) & (low >= 0);
+      IF ok THEN data := data + One(high * 16 + low); INC(i, 3) END
+    END
+  END
+RETURN ok
+END Quoted;
+
+(* The end of the run of printable ASCII without "?" that starts at i. *)
+PROCEDURE Field(s: STRING; i: INTEGER): INTEGER;
+BEGIN WHILE (i < LEN(s)) & (s[i] > " ") & (s[i] < "\u{7f}") & (s[i] # "?") DO INC(i) END
+RETURN i
+END Field;
+
+(* Is there a whole encoded word at i? Then `stop` is behind it. *)
+PROCEDURE Word(s: STRING; i: INTEGER; VAR charset: STRING; VAR data: BYTES; VAR stop: INTEGER): BOOLEAN;
+VAR a, b, c, star, at: INTEGER; ok: BOOLEAN; none: BYTES; kind: CHAR;
+BEGIN
+  ok := (i + 1 < LEN(s)) & (s[i] = "=") & (s[i + 1] = "?");
+  IF ok THEN
+    a := Field(s, i + 2); b := Field(s, a + 1); ok := (a > i + 2) & (b = a + 2) & (b < LEN(s)) & (s[a] = "?") & (s[b] = "?");
+    IF ok THEN c := Field(s, b + 1); ok := (c + 1 < LEN(s)) & (s[c] = "?") & (s[c + 1] = "=") END
+  END;
+  IF ok THEN
+    charset := Text.LowerASCII(Slice(s, i + 2, a));
+    star := Text.Find(charset, "*"); IF star >= 0 THEN charset := Slice(charset, 0, star) END;   (* RFC 2231 adds a language *)
+    kind := s[a + 1]; data := none; stop := c + 2;
+    IF (kind = "Q") OR (kind = "q") THEN ok := Quoted(Slice(s, b + 1, c), data)
+    ELSIF (kind = "B") OR (kind = "b") THEN ok := MIME.Decode("base64", Text.Encode(Slice(s, b + 1, c)), data, at) = S.Ok
+    ELSE ok := FALSE END
+  END
+RETURN ok
+END Word;
+
+(* Put U+FFFD in the place of each control character. *)
+PROCEDURE Harmless(s: STRING): STRING;
+VAR result: STRING; i, start: INTEGER;
+BEGIN
+  start := 0;
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF Charset.Control(s[i]) THEN result := result + (Slice(s, start, i) + "\u{fffd}"); start := i + 1 END
+  END;
+  IF start = 0 THEN result := s ELSE result := result + Slice(s, start, LEN(s)) END
+RETURN result
+END Harmless;
+
+(** The text that a reader should see: every encoded word in `value` decoded, and blanks between two of them dropped.
+    Known are UTF-8, US-ASCII, ISO-8859-1 and windows-1252. A word in another character set, or a broken one, stays as it
+    is. The result holds no line end, NUL or other control character except a tab: each one becomes U+FFFD, so that a
+    decoded word cannot forge a line or a header. Marks that turn the direction of writing do stay. They can make a text
+    look like another one, so treat them yourself where that matters.
+    In a list of addresses, first take the addresses apart and then decode the names: a decoded name can hold any `,` or
+    `<`. Give a header of several lines to Unfold first. *)
+PROCEDURE Decode*(value: STRING): STRING;
+VAR result, charset, other, text: STRING; run, data: BYTES; i, start, stop, next: INTEGER; more, behind: BOOLEAN;
+
+  (* text stands for value[from .. to). What came since the last word is kept, unless it is only blanks between two words. *)
+  PROCEDURE Emit(from, to: INTEGER);
+  VAR k: INTEGER;
+  BEGIN
+    k := start; IF behind THEN WHILE (k < from) & Blank(value[k]) DO INC(k) END END;
+    IF ~behind OR (k < from) THEN result := result + Slice(value, start, from) END;
+    result := result + text; start := to; behind := TRUE
+  END Emit;
+
+BEGIN
+  i := 0; start := 0; behind := FALSE;
+  WHILE i < LEN(value) DO
+    IF (value[i] = "=") & Word(value, i, charset, run, stop) THEN
+      (* Some senders cut a character in two between words, so neighbours in one character set are read as one. *)
+      more := TRUE;
+      WHILE more DO
+        next := stop; WHILE (next < LEN(value)) & Blank(value[next]) DO INC(next) END;
+        more := Word(value, next, other, data, next) & (other = charset);
+        IF more THEN run := run + data; stop := next END
+      END;
+      IF Charset.Read(charset, run, text) = S.Ok THEN Emit(i, stop)
+      ELSE
+        WHILE i < stop DO
+          WHILE Blank(value[i]) DO INC(i) END;
+          ASSERT(Word(value, i, charset, data, next));
+          IF Charset.Read(charset, data, text) = S.Ok THEN Emit(i, next) END;
+          i := next
+        END
+      END;
+      i := stop
+    ELSE INC(i)
+    END
+  END
+RETURN Harmless(result + Slice(value, start, LEN(value)))
+END Decode;
+
+(** A header of several lines as one: a line end goes if a blank follows it, or if nothing does. Any other line end stays,
+    since another header begins there. A line may end in CR LF or in LF. *)
+PROCEDURE Unfold*(lines: STRING): STRING;
+VAR result: STRING; i, start, stop: INTEGER;
+BEGIN
+  start := 0;
+  FOR i := 0 TO LEN(lines) - 1 DO
+    IF (lines[i] = "\n") & ((i + 1 = LEN(lines)) OR Blank(lines[i + 1])) THEN
+      stop := i; IF (stop > start) & (lines[stop - 1] = "\r") THEN DEC(stop) END;
+      result := result + Slice(lines, start, stop); start := i + 1
+    END
+  END
+RETURN result + Slice(lines, start, LEN(lines))
+END Unfold;
+
+(* ---- Writing ---- *)
+
+PROCEDURE ASCIIOnly(s: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(s)) & (ORD(s[i]) < 128) DO INC(i) END
+RETURN i = LEN(s)
+END ASCIIOnly;
+
+(* A field name of RFC 5322: printable ASCII without a colon, and short enough for one line. *)
+PROCEDURE ValidName(name: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(name)) & (name[i] > " ") & (name[i] < "\u{7f}") & (name[i] # ":") DO INC(i) END
+RETURN (LEN(name) > 0) & (LEN(name) < Width) & (i = LEN(name))
+END ValidName;
+
+(* May s stand as it is, so that every reader sees the same? *)
+PROCEDURE Plain(s: STRING): BOOLEAN;
+VAR i, run: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := ASCIIOnly(s) & ~Charset.HasControl(s) & ~Text.Contains(s, "=?") & ((LEN(s) = 0) OR (s[0] # " ") & (s[LEN(s) - 1] # " "));
+  run := 0; i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    IF s[i] = " " THEN run := 0 ELSE INC(run) END;
+    ok := (s[i] # "\t") & (run <= Neat); INC(i)
+  END
+RETURN ok
+END Plain;
+
+(* Encoded words, a blank before each. The first one fits into room characters, if that is worth it. None ends within a character. *)
+PROCEDURE Encoded(s: STRING; room: INTEGER): STRING;
+VAR data: BYTES; block: ARRAY WordBytes OF BYTE; out: ARRAY Neat OF BYTE; at, n, i, most, used, bad: INTEGER; part: Bytes.Range;
+    result, coded: STRING;
+BEGIN
+  data := Text.Encode(s); at := 0; most := (room - 13) DIV 4 * 3;
+  IF (most < 12) OR (most > WordBytes) THEN most := WordBytes END; (* LIMITS.md#encoded-words *)
+  WHILE at < LEN(data) DO
+    n := LEN(data) - at;
+    IF n > most THEN n := most; WHILE (data[at + n] >= 128) & (data[at + n] < 192) DO DEC(n) END END;
+    FOR i := 0 TO n - 1 DO block[i] := data[at + i] END;
+    part.start := 0; part.count := n; ASSERT(B64.Encode(block, part, out, used) = 0); part.count := used;
+    ASSERT(Text.DecodeField(out, part, coded, bad) = 0);
+    result := result + (" =?UTF-8?B?" + coded + "?="); INC(at, n); most := WordBytes
+  END
+RETURN result
+END Encoded;
+
+(* name, a colon, and value in lines of at most 76 characters where its blanks allow it. value starts with a blank. *)
+PROCEDURE Folded(name, value: STRING; VAR line: STRING): INTEGER;
+VAR result: STRING; i, start, stop, column, size, status: INTEGER;
+BEGIN
+  result := name + ":"; column := LEN(name) + 1; status := S.Ok; start := 0;
+  WHILE (status = S.Ok) & (start < LEN(value)) DO
+    (* Some blanks and the word behind them. No blank ends the value, so no line is blank. *)
+    i := start; WHILE Blank(value[i]) DO INC(i) END; stop := i;
+    size := i - start;
+    WHILE (stop < LEN(value)) & ~Blank(value[stop]) DO
+      IF ORD(value[stop]) < 128 THEN INC(size) ELSE INC(size, Text.UTF8Length(STR(value[stop]))) END; INC(stop)
+    END;
+    IF column + size > Width THEN result := result + "\r\n"; column := 0 END;
+    result := result + Slice(value, start, stop); INC(column, size); start := stop;
+    IF column > MaxLine THEN status := S.TooLarge END
+  END;
+  IF status = S.Ok THEN line := result + "\r\n" END
+RETURN status
+END Folded;
+
+(** The whole header for a text that people read, such as a subject, with its line ends: `Subject: Low tide` and CR LF.
+    Text that is not plain ASCII, or that a reader could take for something else, is written as encoded words in UTF-8.
+    No line has more than 76 characters. Decode(Unfold(..)) gives the same text back.
+    Syntax: `name` is no header name of at most 75 characters, or `text` holds a control character other than a tab.
+    TooLarge: `text` is longer than MIME.MaxText. Only Ok sets `line`. *)
+PROCEDURE Line*(name, text: STRING; VAR line: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~ValidName(name) OR Charset.HasControl(text) THEN status := S.Syntax
+  ELSIF LEN(text) > MIME.MaxText THEN status := S.TooLarge
+  ELSIF LEN(text) = 0 THEN status := Folded(name, "", line)
+  ELSIF Plain(text) THEN status := Folded(name, " " + text, line)
+  ELSE status := Folded(name, Encoded(text, Width - LEN(name) - 1), line)
+  END
+RETURN status
+END Line;
+
+(** The whole header for a value that programs read, such as addresses or a media type. It is not encoded, only broken
+    into lines at its blanks, of at most 76 bytes where that is possible. Blanks around the value are dropped.
+    Syntax: `name` is no header name of at most 75 characters, or `value` holds a control character other than a tab.
+    TooLarge: a line would have more than the 998 bytes that RFC 5322 allows, or `value` is longer than MIME.MaxText.
+    Only Ok sets `line`. *)
+PROCEDURE Fold*(name, value: STRING; VAR line: STRING): INTEGER;
+VAR status, start, stop: INTEGER; s: STRING;
+BEGIN
+  start := 0; stop := LEN(value);
+  WHILE (start < stop) & Blank(value[start]) DO INC(start) END;
+  WHILE (start < stop) & Blank(value[stop - 1]) DO DEC(stop) END;
+  IF ~ValidName(name) OR Charset.HasControl(value) THEN status := S.Syntax
+  ELSIF LEN(value) > MIME.MaxText THEN status := S.TooLarge
+  ELSE
+    IF start < stop THEN s := " " + Slice(value, start, stop) END;
+    status := Folded(name, s, line)
+  END
+RETURN status
+END Fold;
+
+(** A person's name as it stands before an address: plain, in quotes, or as encoded words. Put it into a value for Fold:
+    `Phrase(name) + " <ann@example.org>"`. A control character in it is encoded and so cannot start a line. *)
+PROCEDURE Phrase*(name: STRING): STRING;
+VAR i, start: INTEGER; quote: BOOLEAN; result: STRING;
+BEGIN
+  IF LEN(name) = 0 THEN
+  ELSIF ~Plain(name) THEN result := Encoded(name, Width); result := Slice(result, 1, LEN(result))
+  ELSE
+    quote := Text.Contains(name, "  "); start := 0;
+    FOR i := 0 TO LEN(name) - 1 DO
+      IF ~Atom(name[i]) & (name[i] # " ") THEN quote := TRUE END;
+      IF (name[i] = "\"") OR (name[i] = "\\") THEN result := result + (Slice(name, start, i) + "\\"); start := i END
+    END;
+    result := result + Slice(name, start, LEN(name));
+    IF quote THEN result := "\"" + result + "\"" END
+  END
+RETURN result
+END Phrase;
+END MIME.Header.

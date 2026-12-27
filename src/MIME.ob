@@ -1,0 +1,733 @@
+(** Media types such as `text/html; charset=utf-8`, Content-Disposition, safe file names, and whole values in base64 and
+    quoted-printable. MIME.Multipart reads and writes bodies of several parts, MIME.Header the text in mail headers.
+    MIME.Stream and MIME.Transfer do the same work in windows of your own, without a heap.
+    A failed call leaves its results as they were, except where its text says otherwise. *)
+MODULE MIME;
+IMPORT Bytes, Managed := Bytes.Managed, Text, S := MIME.Status, T := MIME.Transfer, Charset := MIME.Charset;
+
+CONST
+  (** Success. *)
+  Ok* = S.Ok;
+  (** There is nothing more to read. *)
+  Done* = S.Done;
+  (** A stream or codec wants more input, or `Finish` if there is none. *)
+  NeedInput* = S.NeedInput;
+  (** A part begins, and its headers can be read. *)
+  Part* = S.Part;
+  (** Some content is in the destination. *)
+  Data* = S.Data;
+  (** The part is complete. *)
+  PartEnd* = S.PartEnd;
+  (** A range or a limit is outside what is allowed. *)
+  InvalidRange* = S.InvalidRange;
+  (** The call does not fit here, such as one before `Open` or `Start`. *)
+  InvalidState* = S.InvalidState;
+  (** The destination is too small. *)
+  NoSpace* = S.NoSpace;
+  (** The text or the bytes break the rules of their format. *)
+  Syntax* = S.Syntax;
+  (** A parameter or header that must be unique occurs twice. *)
+  Duplicate* = S.Duplicate;
+  (** Something required is absent, or what was asked for is not there. *)
+  Missing* = S.Missing;
+  (** The encoding, character set or form is not one that this library reads. *)
+  Unsupported* = S.Unsupported;
+  (** A limit was exceeded. *)
+  TooLarge* = S.TooLarge;
+  (** The input ends too early. *)
+  Truncated* = S.Truncated;
+  (** The content type is not `multipart/...`. *)
+  NotMultipart* = S.NotMultipart;
+  (** The boundary is missing, not permitted, or given twice. *)
+  BadBoundary* = S.BadBoundary;
+  (** The boundary that the caller chose occurs in the content. *)
+  Collision* = S.Collision;
+  (** The file name is not safe to use. *)
+  Unsafe* = S.Unsafe;
+
+  (** The most characters in a media type, a disposition or one of their values. *)
+  MaxText* = 65536; (* LIMITS.md#longest-text *)
+  (** The most parameters in one media type or disposition. *)
+  MaxParameters* = 64; (* LIMITS.md#parameters *)
+  (** The most bytes in a name that SafeFileName accepts. *)
+  MaxFileName* = 255; (* LIMITS.md#file-name *)
+
+  Window = 4096; (* LIMITS.md#windows *)
+
+TYPE
+  (** A media type and its parameters. A plain value: assign it freely, there is nothing to close. *)
+  Media* = RECORD
+    type, subtype: STRING;    (* lower case; empty until the first successful parse *)
+    items: STRING;            (* name NUL value NUL ... ; neither can contain a NUL *)
+    count: INTEGER
+  END;
+
+  (** What a Content-Disposition value says. `kind` is form-data, attachment, inline or another word in lower case, `name`
+      the field of a form, and `isFile` tells an empty file name from none. `filename` is what the sender wrote: never use
+      it as a path, see SafeFileName. *)
+  Disposition* = RECORD
+    kind*, name*, filename*: STRING;
+    isFile*: BOOLEAN
+  END;
+
+  Parameters = RECORD
+    names, values: ARRAY MaxParameters OF STRING;
+    starts: ARRAY MaxParameters OF INTEGER;
+    count: INTEGER
+  END;
+
+(** Is this status a failure? Ok, Done and the events of a stream are none. *)
+PROCEDURE Failed*(status: INTEGER): BOOLEAN;
+RETURN status >= S.FirstFailure
+END Failed;
+
+(** A status in words for a log or a message, in lower case and without a full stop. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF status = Ok THEN s := "success"
+  ELSIF status = Done THEN s := "there is nothing more to read"
+  ELSIF status = NeedInput THEN s := "more input is needed"
+  ELSIF status = Part THEN s := "a part begins"
+  ELSIF status = Data THEN s := "some content was delivered"
+  ELSIF status = PartEnd THEN s := "the part is complete"
+  ELSIF status = InvalidRange THEN s := "a range or limit is outside what is allowed"
+  ELSIF status = InvalidState THEN s := "the call does not fit here, for example before Open or Start"
+  ELSIF status = NoSpace THEN s := "the destination is too small"
+  ELSIF status = Syntax THEN s := "the text breaks the rules of its format"
+  ELSIF status = Duplicate THEN s := "a parameter or header that must be unique occurs twice"
+  ELSIF status = Missing THEN s := "something required is absent"
+  ELSIF status = Unsupported THEN s := "the encoding or character set is not supported"
+  ELSIF status = TooLarge THEN s := "a limit was exceeded"
+  ELSIF status = Truncated THEN s := "the input ends too early"
+  ELSIF status = NotMultipart THEN s := "the content type is not multipart"
+  ELSIF status = BadBoundary THEN s := "the boundary is missing or not permitted"
+  ELSIF status = Collision THEN s := "the boundary occurs in the content"
+  ELSIF status = Unsafe THEN s := "the file name is not safe to use"
+  ELSE s := "unknown status"
+  END
+RETURN s
+END Describe;
+
+(* ---- Lexical rules ---- *)
+
+(* RFC 2045 token. *)
+PROCEDURE TokenChar(c: INTEGER): BOOLEAN;
+RETURN (c > 32) & (c < 127) & (c # 34) & (c # 40) & (c # 41) & (c # 44) & (c # 47)
+     & ~((c >= 58) & (c <= 64)) & ~((c >= 91) & (c <= 93))
+END TokenChar;
+
+(* Also a token in HTTP, which excludes braces. Anything else is written in quotes. *)
+PROCEDURE PlainToken(s: STRING): BOOLEAN;
+VAR i, c: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := LEN(s) > 0; i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    c := ORD(s[i]); ok := TokenChar(c) & (c # 123) & (c # 125); INC(i)
+  END
+RETURN ok
+END PlainToken;
+
+PROCEDURE IsToken(s: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(s)) & TokenChar(ORD(s[i])) DO INC(i) END
+RETURN (LEN(s) > 0) & (i = LEN(s))
+END IsToken;
+
+PROCEDURE Slice(s: STRING; start, stop: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, start, stop - start, part))
+RETURN part
+END Slice;
+
+(* Skip blanks and RFC 822 comments, which may nest. FALSE leaves i at the fault. *)
+PROCEDURE SkipBlanks(s: STRING; VAR i: INTEGER): BOOLEAN;
+VAR depth, c, open: INTEGER; ok, more: BOOLEAN;
+BEGIN
+  depth := 0; ok := TRUE; more := TRUE; open := i;
+  WHILE ok & more & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    IF c = 40 THEN
+      IF depth = 0 THEN open := i END;
+      INC(depth); INC(i)
+    ELSIF depth = 0 THEN
+      IF (c = 32) OR (c = 9) THEN INC(i) ELSE more := FALSE END
+    ELSIF Charset.Control(CHR(c)) THEN ok := FALSE
+    ELSIF c = 41 THEN DEC(depth); INC(i)
+    ELSIF c = 92 THEN
+      INC(i);
+      IF i < LEN(s) THEN
+        IF Charset.Control(s[i]) THEN ok := FALSE ELSE INC(i) END
+      END
+    ELSE INC(i)
+    END
+  END;
+  IF ok & (depth > 0) THEN ok := FALSE; i := open END
+RETURN ok
+END SkipBlanks;
+
+PROCEDURE ReadToken(s: STRING; VAR i: INTEGER; VAR token: STRING): BOOLEAN;
+VAR start: INTEGER;
+BEGIN
+  start := i;
+  WHILE (i < LEN(s)) & TokenChar(ORD(s[i])) DO INC(i) END;
+  token := Slice(s, start, i)
+RETURN i > start
+END ReadToken;
+
+(* A boundary without quotes that needs some. Some senders write boundary=----=_Part_1. We read up to the next blank or semicolon; a reader
+   that stops at the first = would look for another boundary, so we always write such a boundary in quotes. A comma or parenthesis is not
+   accepted, since it could mean something else. *)
+PROCEDURE ReadBoundary(s: STRING; VAR i: INTEGER; VAR value: STRING): BOOLEAN;
+VAR start: INTEGER;
+BEGIN
+  start := i;
+  WHILE (i < LEN(s)) & (TokenChar(ORD(s[i])) OR (s[i] = "=") OR (s[i] = "/") OR (s[i] = ":") OR (s[i] = "?")) DO INC(i) END;
+  value := Slice(s, start, i)
+RETURN i > start
+END ReadBoundary;
+
+(* s[i] is the opening quote. FALSE leaves i at the fault. *)
+PROCEDURE ReadQuoted(s: STRING; VAR i: INTEGER; VAR value: STRING): BOOLEAN;
+VAR start, open, c: INTEGER; ok, closed: BOOLEAN;
+BEGIN
+  open := i; INC(i); start := i; value := ""; ok := TRUE; closed := FALSE;
+  WHILE ok & ~closed & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    IF Charset.Control(CHR(c)) THEN ok := FALSE
+    ELSIF c = 34 THEN value := value + Slice(s, start, i); closed := TRUE; INC(i)
+    ELSIF c = 92 THEN
+      value := value + Slice(s, start, i);
+      INC(i); start := i;                     (* the next character is literal *)
+      IF i = LEN(s) THEN ok := FALSE; open := i - 1
+      ELSIF Charset.Control(s[i]) THEN ok := FALSE
+      ELSE INC(i)
+      END
+    ELSE INC(i)
+    END
+  END;
+  IF ~closed & (i >= LEN(s)) THEN ok := FALSE; i := open END
+RETURN ok
+END ReadQuoted;
+
+(* Read *( ";" [ name "=" value ] ) from i to the end of s. *)
+PROCEDURE ReadParameters(s: STRING; VAR i: INTEGER; VAR list: Parameters): INTEGER;
+VAR name, value: STRING; status, start, k: INTEGER;
+BEGIN
+  status := Ok; list.count := 0;
+  IF ~SkipBlanks(s, i) THEN status := Syntax END;
+  WHILE (status = Ok) & (i < LEN(s)) DO
+    IF s[i] # ";" THEN status := Syntax
+    ELSE
+      INC(i);
+      IF ~SkipBlanks(s, i) THEN status := Syntax
+      ELSIF i = LEN(s) THEN                   (* a trailing semicolon is harmless *)
+      ELSIF s[i] = ";" THEN
+      ELSE
+        start := i; status := Syntax;
+        IF ReadToken(s, i, name) & SkipBlanks(s, i) THEN
+          IF (i < LEN(s)) & (s[i] = "=") THEN
+            INC(i);
+            IF SkipBlanks(s, i) & (i < LEN(s)) THEN
+              IF s[i] = "\"" THEN
+                IF ReadQuoted(s, i, value) THEN status := Ok END
+              ELSIF Text.EqualFoldASCII(name, "boundary") THEN
+                IF ReadBoundary(s, i, value) THEN status := Ok END
+              ELSIF ReadToken(s, i, value) THEN status := Ok
+              END
+            END
+          END
+        END;
+        IF status = Ok THEN
+          name := Text.LowerASCII(name); k := 0;
+          WHILE (k < list.count) & (list.names[k] # name) DO INC(k) END;
+          IF k < list.count THEN status := Duplicate; i := start
+          ELSIF k = MaxParameters THEN status := TooLarge; i := start
+          ELSE
+            list.names[k] := name; list.values[k] := value; list.starts[k] := start;
+            INC(list.count);
+            IF ~SkipBlanks(s, i) THEN status := Syntax END
+          END
+        END
+      END
+    END
+  END
+RETURN status
+END ReadParameters;
+
+(* Appending in the form s := s + (all the rest) lets the runtime extend s in place. With
+   s := s + a + b it would copy s each time, and hostile input could make that slow. *)
+
+(* Always in quotes, as file and field names are written by common senders. *)
+PROCEDURE QuoteAlways(value: STRING): STRING;
+VAR result: STRING; i, start: INTEGER;
+BEGIN
+  result := "\""; start := 0;
+  FOR i := 0 TO LEN(value) - 1 DO
+    IF (value[i] = "\"") OR (value[i] = "\\") THEN
+      result := result + (Slice(value, start, i) + "\\"); start := i
+    END
+  END
+RETURN result + Slice(value, start, LEN(value)) + "\""
+END QuoteAlways;
+
+PROCEDURE Quote(value: STRING): STRING;
+VAR result: STRING;
+BEGIN
+  IF PlainToken(value) THEN result := value ELSE result := QuoteAlways(value) END
+RETURN result
+END Quote;
+
+(* ---- Media types ---- *)
+
+(** Parse `type/subtype; name=value; ...`. On failure `media` is unchanged and `at` is the
+   character where the text went wrong. On success `at` is -1. *)
+PROCEDURE ParseType*(text: STRING; VAR media: Media; VAR at: INTEGER): INTEGER;
+VAR fresh: Media; list: Parameters; i, k, status: INTEGER;
+BEGIN
+  i := 0; status := Syntax;
+  IF LEN(text) > MaxText THEN status := TooLarge; i := MaxText
+  ELSIF SkipBlanks(text, i) & ReadToken(text, i, fresh.type) & SkipBlanks(text, i) THEN
+    IF (i < LEN(text)) & (text[i] = "/") THEN
+      INC(i);
+      IF SkipBlanks(text, i) & ReadToken(text, i, fresh.subtype) THEN
+        status := ReadParameters(text, i, list)
+      END
+    END
+  END;
+  IF status = Ok THEN
+    fresh.type := Text.LowerASCII(fresh.type); fresh.subtype := Text.LowerASCII(fresh.subtype);
+    fresh.count := list.count;
+    FOR k := 0 TO list.count - 1 DO
+      fresh.items := fresh.items + (list.names[k] + "\0" + list.values[k] + "\0")
+    END;
+    media := fresh; at := -1
+  ELSE at := i
+  END
+RETURN status
+END ParseType;
+
+(** The type without parameters, in lower case: "text/html". Empty if never parsed. *)
+PROCEDURE TypeName*(media: Media): STRING;
+VAR s: STRING;
+BEGIN
+  IF LEN(media.type) > 0 THEN s := media.type + "/" + media.subtype END
+RETURN s
+END TypeName;
+
+(** Compare without regard to case or parameters. "text/*" matches every text type. *)
+PROCEDURE Is*(media: Media; name: STRING): BOOLEAN;
+VAR wanted: STRING;
+BEGIN wanted := Text.LowerASCII(name)
+RETURN (LEN(media.type) > 0)
+     & ((wanted = media.type + "/" + media.subtype) OR (wanted = media.type + "/*"))
+END Is;
+
+(* The end of the item that starts at i. *)
+PROCEDURE ItemEnd(s: STRING; i: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN
+  k := i; WHILE s[k] # 0X DO INC(k) END
+RETURN k
+END ItemEnd;
+
+(** How many parameters the media type has. *)
+PROCEDURE ParameterCount*(media: Media): INTEGER;
+RETURN media.count
+END ParameterCount;
+
+(** Parameters in their original order, index from 0, names in lower case. FALSE: there is none with this index. Each call passes over
+    the ones before it, at most MaxParameters. *)
+PROCEDURE ParameterAt*(media: Media; index: INTEGER; VAR name, value: STRING): BOOLEAN;
+VAR i, k: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (index >= 0) & (index < media.count);
+  IF ok THEN
+    i := 0;
+    FOR k := 1 TO 2 * index DO i := ItemEnd(media.items, i) + 1 END; (* LIMITS.md#fixed-by-the-format *)
+    k := ItemEnd(media.items, i); name := Slice(media.items, i, k);
+    i := k + 1; k := ItemEnd(media.items, i); value := Slice(media.items, i, k)
+  END
+RETURN ok
+END ParameterAt;
+
+(** Find a parameter without regard to case. FALSE leaves value unchanged. *)
+PROCEDURE Parameter*(media: Media; name: STRING; VAR value: STRING): BOOLEAN;
+VAR k: INTEGER; wanted, found, its: STRING; ok: BOOLEAN;
+BEGIN
+  wanted := Text.LowerASCII(name); k := 0; ok := FALSE;
+  WHILE ~ok & ParameterAt(media, k, found, its) DO ok := found = wanted; INC(k) END;
+  IF ok THEN value := its END
+RETURN ok
+END Parameter;
+
+(** Add a parameter, or replace the one with this name. InvalidState: `media` was never parsed. Syntax: no name of a
+    parameter, or a control character in the value. TooLarge: more than MaxParameters. On failure `media` is unchanged. *)
+PROCEDURE SetParameter*(VAR media: Media; name, value: STRING): INTEGER;
+VAR fresh: Media; k, status: INTEGER; wanted, itsName, itsValue: STRING; replaced: BOOLEAN;
+
+  PROCEDURE Add(n, v: STRING);
+  BEGIN fresh.items := fresh.items + (n + "\0" + v + "\0"); INC(fresh.count)
+  END Add;
+
+BEGIN
+  IF LEN(media.type) = 0 THEN status := InvalidState
+  ELSIF ~IsToken(name) OR Charset.HasControl(value) THEN status := Syntax
+  ELSIF (LEN(name) > MaxText) OR (LEN(value) > MaxText) THEN status := TooLarge
+  ELSE
+    fresh.type := media.type; fresh.subtype := media.subtype;
+    wanted := Text.LowerASCII(name); replaced := FALSE; k := 0;
+    WHILE ParameterAt(media, k, itsName, itsValue) DO
+      IF itsName = wanted THEN Add(wanted, value); replaced := TRUE ELSE Add(itsName, itsValue) END;
+      INC(k)
+    END;
+    IF ~replaced THEN Add(wanted, value) END;
+    IF fresh.count > MaxParameters THEN status := TooLarge
+    ELSE media := fresh; status := Ok
+    END
+  END
+RETURN status
+END SetParameter;
+
+(** The text of a media type. Values are quoted where needed. Empty if never parsed. *)
+PROCEDURE FormatType*(media: Media): STRING;
+VAR s, name, value: STRING; k: INTEGER;
+BEGIN
+  s := TypeName(media); k := 0;
+  WHILE ParameterAt(media, k, name, value) DO
+    s := s + ("; " + name + "=" + Quote(value)); INC(k)
+  END
+RETURN s
+END FormatType;
+
+(* ---- Extended parameters ---- *)
+
+PROCEDURE Hex(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (c >= 48) & (c <= 57) THEN n := c - 48
+  ELSIF (c >= 65) & (c <= 70) THEN n := c - 55
+  ELSIF (c >= 97) & (c <= 102) THEN n := c - 87
+  ELSE n := -1
+  END
+RETURN n
+END Hex;
+
+PROCEDURE OneByte(b: BYTE): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := b
+RETURN BYTES(one)
+END OneByte;
+
+(* Undo percent escapes in s from i on. *)
+PROCEDURE Percent(s: STRING; i: INTEGER; VAR data: BYTES): BOOLEAN;
+VAR c, high, low: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  WHILE ok & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    IF c > 126 THEN ok := FALSE
+    ELSIF c # 37 THEN data := data + OneByte(c); INC(i)
+    ELSIF i + 2 >= LEN(s) THEN ok := FALSE
+    ELSE
+      high := Hex(ORD(s[i + 1])); low := Hex(ORD(s[i + 2]));
+      ok := (high >= 0) & (low >= 0);
+      IF ok THEN data := data + OneByte(high * 16 + low); INC(i, 3) END
+    END
+  END
+RETURN ok
+END Percent;
+
+(* RFC 2231: name*=charset'language'text, or numbered pieces name*0, name*1 ... of which
+   the first may name the character set and those ending in * use percent escapes.
+   Missing: no such parameter. `at` is set only on another failure. *)
+PROCEDURE Extended(list: Parameters; name: STRING; VAR value: STRING; VAR at: INTEGER): INTEGER;
+VAR status, piece, k, n, i, first: INTEGER; data: BYTES; charset, text: STRING; single, more, escaped: BOOLEAN;
+
+  PROCEDURE Find(wanted: STRING): BOOLEAN;
+  BEGIN k := 0; WHILE (k < list.count) & (list.names[k] # wanted) DO INC(k) END
+  RETURN k < list.count
+  END Find;
+
+BEGIN
+  status := Missing; piece := 0; more := TRUE; charset := "utf-8"; first := 0;
+  single := Find(name + "*");
+  WHILE more DO
+    IF single THEN escaped := TRUE; more := FALSE
+    ELSE
+      escaped := Find(name + "*" + Text.FromInt(piece) + "*");
+      IF ~escaped THEN more := Find(name + "*" + Text.FromInt(piece)) END
+    END;
+    IF k < list.count THEN
+      IF piece = 0 THEN first := k; status := Ok END;
+      i := 0; n := list.starts[k];
+      IF escaped & (piece = 0) THEN
+        i := Text.Find(list.values[k], "'");
+        IF i >= 0 THEN
+          charset := Text.LowerASCII(Slice(list.values[k], 0, i));
+          i := Text.FindFrom(list.values[k], "'", i + 1) + 1
+        ELSE i := 0
+        END;
+        IF i = 0 THEN status := Syntax; more := FALSE END
+      END;
+      IF status = Ok THEN
+        IF ~escaped THEN data := data + Text.Encode(list.values[k])
+        ELSIF ~Percent(list.values[k], i, data) THEN status := Syntax; more := FALSE
+        END
+      END;
+      INC(piece)
+    END
+  END;
+  IF status = Ok THEN
+    n := list.starts[first];
+    status := Charset.Read(charset, data, text);
+    IF status # Ok THEN
+    ELSIF Charset.HasControl(text) THEN status := Syntax
+    ELSE value := text
+    END
+  END;
+  IF (status # Ok) & (status # Missing) THEN at := n END
+RETURN status
+END Extended;
+
+(** The value of a parameter sent in the RFC 2231 forms name*=utf-8''... or name*0, name*1 ...,
+   which mail uses for text outside ASCII and for long values. Parameter does not look at
+   these. Missing: there is none. Syntax, Unsupported: it cannot be decoded. Only Ok sets
+   `value`. *)
+PROCEDURE ExtendedParameter*(media: Media; name: STRING; VAR value: STRING): INTEGER;
+VAR list: Parameters; k, ignored: INTEGER;
+BEGIN
+  FOR k := 0 TO media.count - 1 DO ASSERT(ParameterAt(media, k, list.names[k], list.values[k])) END;
+  list.count := media.count
+RETURN Extended(list, Text.LowerASCII(name), value, ignored)
+END ExtendedParameter;
+
+(* ---- Content-Disposition ---- *)
+
+(** Parse a Content-Disposition value such as `form-data; name="photo"; filename="a.png"`.
+   On failure `disposition` is unchanged and `at` is the character that went wrong. *)
+PROCEDURE ParseDisposition*(text: STRING; VAR disposition: Disposition; VAR at: INTEGER): INTEGER;
+VAR fresh: Disposition; list: Parameters; i, k, status: INTEGER; named: BOOLEAN;
+BEGIN
+  i := 0; status := Syntax; named := FALSE;
+  IF LEN(text) > MaxText THEN status := TooLarge; i := MaxText
+  ELSIF SkipBlanks(text, i) & ReadToken(text, i, fresh.kind) THEN
+    status := ReadParameters(text, i, list)
+  END;
+  IF status = Ok THEN
+    fresh.kind := Text.LowerASCII(fresh.kind);
+    FOR k := 0 TO list.count - 1 DO
+      IF list.names[k] = "name" THEN fresh.name := list.values[k]; named := TRUE
+      ELSIF list.names[k] = "filename" THEN fresh.filename := list.values[k]; fresh.isFile := TRUE
+      END
+    END;
+    IF fresh.kind = "form-data" THEN
+      (* RFC 7578 requires a name and forbids filename*, which receivers would read differently. *)
+      k := 0;
+      WHILE (k < list.count) & ~Text.StartsWith(list.names[k], "filename*")
+          & ~Text.StartsWith(list.names[k], "name*") DO INC(k) END;
+      IF k < list.count THEN status := Unsupported; i := list.starts[k]
+      ELSIF ~named THEN status := Missing; i := LEN(text)
+      END
+    ELSE
+      status := Extended(list, "filename", fresh.filename, i);
+      IF status = Ok THEN fresh.isFile := TRUE
+      ELSIF (status = Unsupported) & fresh.isFile THEN status := Ok
+      ELSIF status = Missing THEN
+        (* A later piece without the first one, and no other name: nobody can say what the name was. *)
+        status := Ok; k := 0; WHILE (k < list.count) & ~Text.StartsWith(list.names[k], "filename*") DO INC(k) END;
+        IF ~fresh.isFile & (k < list.count) THEN status := Syntax; i := list.starts[k] END
+      END
+    END
+  END;
+  IF status = Ok THEN disposition := fresh; at := -1 ELSE at := i END
+RETURN status
+END ParseDisposition;
+
+PROCEDURE ASCIIOnly(s: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(s)) & (ORD(s[i]) < 128) DO INC(i) END
+RETURN i = LEN(s)
+END ASCIIOnly;
+
+PROCEDURE PercentEncode(s: STRING): STRING;
+VAR data: BYTES; result: STRING; i, b: INTEGER;
+
+  PROCEDURE Digit(n: INTEGER): STRING;
+  VAR c: INTEGER;
+  BEGIN
+    IF n < 10 THEN c := 48 + n ELSE c := 55 + n END
+  RETURN STR(CHR(c))
+  END Digit;
+
+BEGIN
+  data := Text.Encode(s);
+  FOR i := 0 TO LEN(data) - 1 DO
+    b := data[i];
+    IF (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122)
+       OR (b = 45) OR (b = 46) OR (b = 95) THEN result := result + STR(CHR(b))
+    ELSE result := result + ("%" + Digit(b DIV 16) + Digit(b MOD 16))
+    END
+  END
+RETURN result
+END PercentEncode;
+
+(** Write a Content-Disposition value. Control characters are refused with Syntax, so the
+   result cannot start another header. A file name outside ASCII is written as UTF-8 in
+   form-data (RFC 7578) and as filename*=UTF-8''... elsewhere (RFC 2231, RFC 6266). *)
+PROCEDURE FormatDisposition*(disposition: Disposition; VAR text: STRING): INTEGER;
+VAR s: STRING; form: BOOLEAN; status: INTEGER;
+BEGIN
+  IF ~IsToken(disposition.kind) OR Charset.HasControl(disposition.name) OR Charset.HasControl(disposition.filename) THEN
+    status := Syntax
+  ELSIF (LEN(disposition.kind) > MaxText) OR (LEN(disposition.name) > MaxText)
+     OR (LEN(disposition.filename) > MaxText) THEN status := TooLarge
+  ELSE
+    s := Text.LowerASCII(disposition.kind); form := s = "form-data";
+    IF form OR (LEN(disposition.name) > 0) THEN
+      s := s + "; name=" + QuoteAlways(disposition.name)
+    END;
+    IF disposition.isFile OR (LEN(disposition.filename) > 0) THEN
+      IF form OR ASCIIOnly(disposition.filename) THEN
+        s := s + "; filename=" + QuoteAlways(disposition.filename)
+      ELSE s := s + "; filename*=UTF-8''" + PercentEncode(disposition.filename)
+      END
+    END;
+    text := s; status := Ok
+  END
+RETURN status
+END FormatDisposition;
+
+(* ---- File names ---- *)
+
+(* A name Windows keeps for a device, whatever its extension. *)
+PROCEDURE Reserved(name: STRING): BOOLEAN;
+VAR stem, digit: STRING; i: INTEGER; hit: BOOLEAN;
+BEGIN
+  stem := Text.LowerASCII(name); i := Text.Find(stem, ".");
+  IF i >= 0 THEN stem := Slice(stem, 0, i) END;
+  stem := Text.TrimRight(stem);
+  hit := (stem = "con") OR (stem = "prn") OR (stem = "aux") OR (stem = "nul")
+      OR (stem = "conin$") OR (stem = "conout$");
+  IF ~hit & (LEN(stem) = 4) & (Text.StartsWith(stem, "com") OR Text.StartsWith(stem, "lpt")) THEN
+    digit := Slice(stem, 3, 4);
+    hit := (digit >= "0") & (digit <= "9") OR (digit = "\u{b9}") OR (digit = "\u{b2}") OR (digit = "\u{b3}")
+  END
+RETURN hit
+END Reserved;
+
+(* Characters that are invisible, reorder text, or mean something to a file system. *)
+PROCEDURE RiskyChar(c: INTEGER): BOOLEAN;
+RETURN (c < 32) OR (c >= 127) & (c < 160)
+    OR (c = 34) OR (c = 42) OR (c = 58) OR (c = 60) OR (c = 62) OR (c = 63) OR (c = 124)
+    OR (c = 0ADH) OR (c = 034FH) OR (c = 061CH) OR (c = 115FH) OR (c = 1160H) OR (c = 17B4H) OR (c = 17B5H) OR (c = 180EH)
+    OR (c >= 200BH) & (c <= 200FH) OR (c >= 2028H) & (c <= 202EH) OR (c >= 2060H) & (c <= 206FH)
+    OR (c = 3164H) OR (c = 0FEFFH) OR (c = 0FFA0H) OR (c >= 0FFF0H) & (c <= 0FFFBH)
+    OR (c >= 0E0000H) & (c <= 0E00FFH) OR (c >= 0E01F0H) & (c <= 0E0FFFH)
+END RiskyChar;
+
+(* The blanks of Unicode. *)
+PROCEDURE WideBlank(c: INTEGER): BOOLEAN;
+RETURN (c = 32) OR (c = 0A0H) OR (c = 1680H) OR (c >= 2000H) & (c <= 200AH) OR (c = 202FH) OR (c = 205FH) OR (c = 3000H)
+END WideBlank;
+
+(** Take the last component of a sender's file name, after the last / or \. Refuse with
+   Unsafe, leaving `safe` unchanged, when that is empty, begins with a dot, a hyphen or `~`, begins or ends with a blank of any kind,
+   ends with a dot, is reserved by Windows, holds a risky character or exceeds MaxFileName bytes. A hyphen would look like an option
+   to a command, and `~` like a home folder to a shell.
+   The result is one path component. It can still name a file that already exists. *)
+PROCEDURE SafeFileName*(filename: STRING; VAR safe: STRING): INTEGER;
+VAR name: STRING; i, start, status, n: INTEGER; ok: BOOLEAN;
+BEGIN
+  start := LEN(filename);
+  WHILE (start > 0) & (filename[start - 1] # "/") & (filename[start - 1] # "\\") DO DEC(start) END;
+  name := Slice(filename, start, LEN(filename)); n := LEN(name);
+  ok := (n > 0) & (n <= MaxFileName);
+  IF ok THEN
+    ok := (name[0] # ".") & (name[0] # "-") & (name[0] # "~") & (name[n - 1] # ".")
+        & ~WideBlank(ORD(name[0])) & ~WideBlank(ORD(name[n - 1]))
+        & (Text.UTF8Length(name) <= MaxFileName) & ~Reserved(name)
+  END;
+  i := 0; WHILE ok & (i < n) DO ok := ~RiskyChar(ORD(name[i])); INC(i) END;
+  IF ok THEN safe := name; status := Ok ELSE status := Unsafe END
+RETURN status
+END SafeFileName;
+
+(* ---- Transfer encodings on whole values ---- *)
+
+(* Fill a window from data[pos ..]. *)
+PROCEDURE Refill(data: BYTES; VAR pos: INTEGER; VAR window: ARRAY OF BYTE; VAR input: Bytes.Range);
+VAR part: Bytes.Range;
+BEGIN
+  part.start := pos; part.count := LEN(data) - pos;
+  IF part.count > LEN(window) THEN part.count := LEN(window) END;
+  ASSERT(Managed.CopyFrom(data, part, window, 0));
+  INC(pos, part.count); input.start := 0; input.count := part.count
+END Refill;
+
+PROCEDURE Append(VAR result: BYTES; window: ARRAY OF BYTE; count: INTEGER);
+VAR more: BYTES;
+BEGIN
+  ASSERT(Managed.Freeze(window, count, more) = Managed.Ok);
+  result := result + more
+END Append;
+
+PROCEDURE Convert(VAR codec: T.Codec; data: BYTES; VAR result: BYTES; VAR at: INTEGER): INTEGER;
+VAR src, dst: ARRAY Window OF BYTE; input: Bytes.Range; made: BYTES; pos, count, event, status: INTEGER;
+BEGIN
+  pos := 0; input.start := 0; input.count := 0;
+  REPEAT
+    event := T.Next(codec, src, input, dst, count);
+    IF event = Data THEN Append(made, dst, count)
+    ELSIF event = NeedInput THEN
+      IF pos = LEN(data) THEN T.Finish(codec) ELSE Refill(data, pos, src, input) END
+    END
+  UNTIL (event = Done) OR Failed(event);
+  IF event = Done THEN result := made; status := Ok ELSE status := event END;
+  at := T.ErrorAt(codec)
+RETURN status
+END Convert;
+
+PROCEDURE Kind(encoding: STRING): INTEGER;
+VAR s: STRING; kind: INTEGER;
+BEGIN
+  s := Text.LowerASCII(Text.Trim(encoding));
+  IF s = "base64" THEN kind := T.Base64
+  ELSIF s = "quoted-printable" THEN kind := T.QuotedPrintable
+  ELSIF (s = "") OR (s = "7bit") OR (s = "8bit") OR (s = "binary") THEN kind := T.Identity
+  ELSE kind := -1
+  END
+RETURN kind
+END Kind;
+
+(** Undo a Content-Transfer-Encoding: base64, quoted-printable, or 7bit, 8bit, binary and
+   "", which change nothing. On failure `result` is unchanged and `at` is the byte that
+   went wrong, or -1 for an unknown encoding. *)
+PROCEDURE Decode*(encoding: STRING; data: BYTES; VAR result: BYTES; VAR at: INTEGER): INTEGER;
+VAR codec: T.Codec; kind, status: INTEGER;
+BEGIN
+  kind := Kind(encoding); status := Ok; at := -1;
+  IF kind < 0 THEN status := Unsupported
+  ELSIF kind = T.Identity THEN result := data
+  ELSE
+    status := T.OpenDecoder(codec, kind); ASSERT(status = Ok);
+    status := Convert(codec, data, result, at)
+  END
+RETURN status
+END Decode;
+
+(** Apply base64 or quoted-printable, in lines of at most 76 characters. Unsupported: any other encoding. *)
+PROCEDURE Encode*(encoding: STRING; data: BYTES; VAR result: BYTES): INTEGER;
+VAR codec: T.Codec; kind, status, at: INTEGER;
+BEGIN
+  kind := Kind(encoding);
+  IF (kind < 0) OR (kind = T.Identity) THEN status := Unsupported
+  ELSE
+    status := T.OpenEncoder(codec, kind); ASSERT(status = Ok);
+    status := Convert(codec, data, result, at)
+  END
+RETURN status
+END Encode;
+END MIME.

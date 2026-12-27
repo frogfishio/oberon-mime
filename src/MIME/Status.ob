@@ -1,0 +1,45 @@
+(** One numbering for every module of this package. MIME exports the same names. Import this module where MIME cannot be
+    used, because a program is built without a heap. A status below FirstFailure is no failure. *)
+MODULE MIME.Status;
+CONST
+  (** Success. *)
+  Ok* = 0;
+  (** There is nothing more to read. *)
+  Done* = 1;
+  (** A stream or codec wants more input, or `Finish` if there is none. *)
+  NeedInput* = 2;
+  (** A part begins, and its headers can be read. *)
+  Part* = 3;
+  (** Some content is in the destination. *)
+  Data* = 4;
+  (** The part is complete. *)
+  PartEnd* = 5;
+  (** The first number that is a failure. All that are smaller are Ok or an event. *)
+  FirstFailure* = 10; (* LIMITS.md#fixed-by-the-format *)
+  (** A range or a limit is outside what is allowed. *)
+  InvalidRange* = 10;
+  (** The call does not fit here, such as one before `Open` or `Start`. *)
+  InvalidState* = 11;
+  (** The destination is too small. *)
+  NoSpace* = 12;
+  (** The text or the bytes break the rules of their format. *)
+  Syntax* = 13;
+  (** A parameter or header that must be unique occurs twice. *)
+  Duplicate* = 14;
+  (** Something required is absent, or what was asked for is not there. *)
+  Missing* = 15;
+  (** The encoding, character set or form is not one that this library reads. *)
+  Unsupported* = 16;
+  (** A limit was exceeded. *)
+  TooLarge* = 17;
+  (** The input ends too early. *)
+  Truncated* = 18;
+  (** The content type is not `multipart/...`. *)
+  NotMultipart* = 19;
+  (** The boundary is missing, not permitted, or given twice. *)
+  BadBoundary* = 20;
+  (** The boundary that the caller chose occurs in the content. *)
+  Collision* = 21;
+  (** The file name is not safe to use. *)
+  Unsafe* = 22;
+END MIME.Status.

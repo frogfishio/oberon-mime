@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/mime"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Media types, multipart bodies, form uploads, mail headers with encoded words, and transfer encodings, with limits on what a stranger can send."
+keywords = ["oberon", "oberon-07z", "mime", "multipart", "form-data", "mail"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/encoding" = "^1.0.1"
+"@oberon/stdlib" = "^1.0.0"

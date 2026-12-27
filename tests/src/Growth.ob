@@ -1,0 +1,116 @@
+MODULE Growth;
+(* What a stranger can make long: the time has to grow with the length, not with its square. Each kind of input is measured with one
+   eighth of its length and with all of it. Eight times the time is right and 64 times would be the square, so 24 times tells them
+   apart. A busy computer can spoil a measurement, so there are three attempts. *)
+IMPORT MIME, H := MIME.Header, Multipart := MIME.Multipart, Text, Time;
+
+CONST Size = 1000000; Attempts = 3; Spare = 200;
+
+VAR clock: Time.Clock;
+
+(* s again and again, about size characters in all. *)
+PROCEDURE Long(s: STRING; size: INTEGER): STRING;
+VAR t: STRING;
+BEGIN ASSERT(Text.Repeat(s, size DIV LEN(s), t))
+RETURN t
+END Long;
+
+(* The text of the only part in a body with the boundary b. *)
+PROCEDURE Only(body: STRING): STRING;
+VAR r: Multipart.Reader; p: Multipart.Part; s: STRING;
+BEGIN
+  ASSERT((Multipart.OpenBoundary(r, "b", Text.Encode(body)) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Ok));
+  ASSERT((Multipart.AsText(p, s) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Done))
+RETURN s
+END Only;
+
+(* Count the parts, and in each the headers one after another by number, in both loops that people write. *)
+PROCEDURE Count(body: STRING; VAR headers: INTEGER): INTEGER;
+VAR r: Multipart.Reader; p: Multipart.Part; limits: Multipart.Limits; name, value: STRING; k, parts: INTEGER;
+BEGIN
+  Multipart.Defaults(limits); limits.parts := LEN(body); parts := 0; headers := 0;
+  ASSERT((Multipart.OpenBoundary(r, "b", Text.Encode(body)) = MIME.Ok) & (Multipart.Limit(r, limits) = MIME.Ok));
+  WHILE Multipart.Next(r, p) = MIME.Ok DO
+    INC(parts); k := 0; WHILE Multipart.HeaderAt(p, k, name, value) DO INC(k) END; INC(headers, k);
+    FOR k := 0 TO Multipart.HeaderCount(p) - 1 DO ASSERT(Multipart.HeaderAt(p, k, name, value)) END
+  END;
+  ASSERT(Multipart.Next(r, p) = MIME.Done)
+RETURN parts
+END Count;
+
+(* A mail in a mail in a mail, and only the outermost opened. *)
+PROCEDURE Nested(levels: INTEGER);
+VAR r: Multipart.Reader; p: Multipart.Part; head, tail, s: STRING; i: INTEGER;
+BEGIN
+  FOR i := 1 TO levels DO
+    head := head + ("--" + Text.FromInt(i) + "\r\nContent-Type: multipart/mixed; boundary=" + Text.FromInt(i + 1) + "\r\n\r\n");
+    tail := tail + ("\r\n--" + Text.FromInt(levels + 1 - i) + "--")
+  END;
+  ASSERT((Multipart.OpenBoundary(r, "1", Text.Encode(head + tail)) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Ok));
+  FOR i := 2 TO 10 DO
+    ASSERT(Multipart.Header(p, "Content-Type", s) & (Multipart.Open(r, s, p.content) = MIME.Ok) & (Multipart.Next(r, p) = MIME.Ok))
+  END
+END Nested;
+
+PROCEDURE Finish(content: STRING);
+VAR w: Multipart.Writer; p: Multipart.Part; type: STRING; body: BYTES;
+BEGIN
+  ASSERT(Multipart.Start(w, "multipart/mixed") = MIME.Ok); p.content := Text.Encode(content);
+  ASSERT((Multipart.Add(w, p) = MIME.Ok) & (Multipart.Finish(w, type, body) = MIME.Ok))
+END Finish;
+
+(* The milliseconds for one kind of input. *)
+PROCEDURE Took(kind, size: INTEGER): INTEGER;
+VAR start: Time.Instant; d: Time.Duration; s, t: STRING; k: INTEGER;
+BEGIN
+  Time.Now(clock, start);
+  CASE kind OF
+    0: s := Long("\r\n--b-x\r\n--c", size); ASSERT(Only("--b\r\n\r\n" + s + "\r\n--b--") = s)
+  | 1: ASSERT(LEN(Only("--b\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + Long("=41 b=\r\n", size) + "\r\n--b--")) = size DIV 8 * 3)
+  | 2: s := "--b\r\nContent-Transfer-Encoding: base64\r\nContent-Type: text/plain; charset=latin1\r\n\r\n";
+      ASSERT(LEN(Only(s + Long("6enp\r\n", size) + "\r\n--b--")) = size DIV 6 * 3)
+  | 3: ASSERT(Text.Repeat("A: 1\r\n", 128, s)); s := "--b\r\n" + s + "\r\nx\r\n"; ASSERT(Count(Long(s, size) + "--b--", k) * 128 = k)
+  | 4: ASSERT(Count(Long("--b\r\n\r\n\r\n", size) + "--b--", k) = size DIV 9)
+  | 5: Finish(Long("oberon-mime-0", size))
+  | 6: Nested(size DIV 60)
+  | 7: ASSERT(LEN(H.Decode(Long("=?utf-8?q?a?= ", size))) = size DIV 14 + 1)
+  | 8: s := Long("=?utf-8?q?=E9?= ", size); ASSERT(H.Decode(s) = s)
+  | 9: s := Long("=?utf-8?q?", size); ASSERT(H.Decode(s) = s)
+  | 10: ASSERT(LEN(H.Decode(Long("\0é", size DIV 4))) = size DIV 4)
+  | 11: ASSERT(LEN(H.Unfold(Long("é\r\n ", size))) = size DIV 2)
+  | 12: t := H.Phrase(Long("é\"", size)); ASSERT(LEN(t) > size)
+  | 13: s := "--b\r\n" + Long("A: 1\r\n", size * 768 DIV Size) + "\r\nx\r\n"; ASSERT(Count(Long(s, 300 * LEN(s)) + "--b--", k) = 300)
+  | 14: ASSERT(LEN(H.Decode(Long("=?utf-8?q?a?= b ", size))) = size DIV 16 * 4)
+  END;
+  ASSERT(Time.Since(clock, start, d))
+RETURN Time.InMilliseconds(d)
+END Took;
+
+PROCEDURE Linear(kind: INTEGER): BOOLEAN;
+VAR attempt, small: INTEGER; ok: BOOLEAN;
+BEGIN
+  attempt := 0;
+  REPEAT INC(attempt); small := Took(kind, Size DIV 8); ok := Took(kind, Size) <= 24 * small + Spare UNTIL ok OR (attempt = Attempts)
+RETURN ok
+END Linear;
+
+PROCEDURE Run*;
+BEGIN
+  Time.System(clock);
+  ASSERT(Linear(0)); (* near delimiters *)
+  ASSERT(Linear(1)); (* quoted-printable *)
+  ASSERT(Linear(2)); (* base64 in latin1 *)
+  ASSERT(Linear(13)); (* many headers in each part *)
+  ASSERT(Linear(3)); (* headers by number *)
+  ASSERT(Linear(4)); (* parts *)
+  ASSERT(Linear(5)); (* a boundary for hostile content *)
+  ASSERT(Linear(6)); (* nested bodies *)
+  ASSERT(Linear(7)); (* encoded words side by side, read as one *)
+  ASSERT(Linear(14)); (* encoded words with text between *)
+  ASSERT(Linear(8)); (* broken words *)
+  ASSERT(Linear(9)); (* unfinished words *)
+  ASSERT(Linear(10)); (* control characters *)
+  ASSERT(Linear(11)); (* folded lines *)
+  ASSERT(Linear(12)) (* a long name *)
+END Run;
+END Growth.

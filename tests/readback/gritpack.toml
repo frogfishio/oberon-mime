@@ -1,0 +1,11 @@
+[package]
+name = "@oberon/test-mime-readback"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/mime" = "^1.0.0"
+"@oberon/encoding" = "^1.0.1"
+"@oberon/stdlib" = "^1.0.0"

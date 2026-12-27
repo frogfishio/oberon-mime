@@ -1,0 +1,62 @@
+(** Internal: text from bytes in the character sets that this library reads, and the characters that it refuses in headers. *)
+MODULE MIME.Charset;
+IMPORT Managed := Bytes.Managed, Text, U := Text.UTF8, S := MIME.Status;
+
+CONST
+  Window = 4096; (* LIMITS.md#windows *)
+  (* Bytes 80H to 9FH in windows-1252. A blank: the character set has nothing there. *)
+  Upper = "€ ‚ƒ„…†‡ˆ‰Š‹Œ Ž  ‘’“”•–—˜™š›œ žŸ";
+
+(** A line end, NUL or other control character in the sense of Unicode, U+2028 and U+2029 too: what no header may hold. A tab is a blank,
+    not a control character here. *)
+PROCEDURE Control*(c: CHAR): BOOLEAN;
+VAR n: INTEGER;
+BEGIN n := ORD(c)
+RETURN (n < 32) & (n # 9) OR (n >= 127) & (n < 160) OR (n = 2028H) OR (n = 2029H)
+END Control;
+
+(** Is there one in s? *)
+PROCEDURE HasControl*(s: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(s)) & ~Control(s[i]) DO INC(i) END
+RETURN i < LEN(s)
+END HasControl;
+
+PROCEDURE Western(data: BYTES; VAR text: STRING): INTEGER;
+VAR window: ARRAY Window OF BYTE; all, more: BYTES; i, at, c, used, status: INTEGER;
+
+  PROCEDURE Flush;
+  BEGIN ASSERT(Managed.Freeze(window, used, more) = Managed.Ok); all := all + more; used := 0
+  END Flush;
+
+BEGIN
+  status := S.Ok; used := 0; i := 0;
+  WHILE (status = S.Ok) & (i < LEN(data)) DO
+    c := data[i]; INC(i);
+    IF (c >= 128) & (c < 160) THEN
+      c := ORD(Upper[c - 128]); IF c = 32 THEN status := S.Syntax END
+    END;
+    IF used + 3 > Window THEN Flush END;
+    IF c < 128 THEN window[used] := c; INC(used)
+    ELSIF c < 2048 THEN window[used] := 192 + c DIV 64; window[used + 1] := 128 + c MOD 64; INC(used, 2)
+    ELSE window[used] := 224 + c DIV 4096; window[used + 1] := 128 + c DIV 64 MOD 64; window[used + 2] := 128 + c MOD 64; INC(used, 3)
+    END
+  END;
+  IF status = S.Ok THEN Flush; ASSERT(Text.Decode(all, text, at) = U.Ok) END
+RETURN status
+END Western;
+
+(** Ok, Unsupported for an unknown character set, or Syntax for bytes that mean nothing in it. Only Ok sets `text`. *)
+PROCEDURE Read*(charset: STRING; data: BYTES; VAR text: STRING): INTEGER;
+VAR name: STRING; at, status: INTEGER;
+BEGIN
+  name := Text.LowerASCII(charset);
+  IF (name = "utf-8") OR (name = "utf8") OR (name = "us-ascii") OR (name = "ascii") THEN
+    IF Text.Decode(data, text, at) = U.Ok THEN status := S.Ok ELSE status := S.Syntax END
+  ELSIF (name = "iso-8859-1") OR (name = "latin1") OR (name = "windows-1252") OR (name = "cp1252") THEN
+    status := Western(data, text)
+  ELSE status := S.Unsupported
+  END
+RETURN status
+END Read;
+END MIME.Charset.

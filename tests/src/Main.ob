@@ -1,0 +1,312 @@
+MODULE Main;
+IMPORT MIME, Multipart := MIME.Multipart, Growth, Senders, Text;
+
+VAR at: INTEGER;
+
+PROCEDURE B(s: STRING): BYTES;
+RETURN Text.Encode(s)
+END B;
+
+PROCEDURE Latin(b: BYTE): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := b
+RETURN BYTES(one)
+END Latin;
+
+(* ---- Media types ---- *)
+
+PROCEDURE Refused(text: STRING; status, position: INTEGER): BOOLEAN;
+VAR m: MIME.Media; got: INTEGER; before: STRING;
+BEGIN
+  ASSERT(MIME.ParseType("a/b; c=d", m, at) = MIME.Ok); before := MIME.FormatType(m);
+  got := MIME.ParseType(text, m, at)
+RETURN (got = status) & (at = position) & (MIME.FormatType(m) = before)
+END Refused;
+
+PROCEDURE Types;
+VAR m, copy: MIME.Media; v, n, long: STRING; i: INTEGER;
+BEGIN
+  ASSERT((MIME.TypeName(m) = "") & (MIME.FormatType(m) = "") & ~MIME.Is(m, "/") & ~MIME.Is(m, "/*"));
+  ASSERT(MIME.SetParameter(m, "a", "b") = MIME.InvalidState);
+  ASSERT(MIME.ParseType("Text/Plain; CharSet=\"utf-8\"", m, at) = MIME.Ok);
+  ASSERT((at = -1) & (MIME.TypeName(m) = "text/plain") & MIME.Is(m, "TEXT/plain") & MIME.Is(m, "text/*"));
+  ASSERT(~MIME.Is(m, "text/html") & ~MIME.Is(m, "image/*") & ~MIME.Is(m, "text") & ~MIME.Is(m, ""));
+  ASSERT(MIME.Parameter(m, "charset", v) & (v = "utf-8"));
+  ASSERT(~MIME.Parameter(m, "boundary", v) & (v = "utf-8"));
+  (* RFC 2045, 5.1: these two are equivalent. *)
+  ASSERT(MIME.ParseType("text/plain; charset=us-ascii (Plain text)", m, at) = MIME.Ok);
+  ASSERT(MIME.Parameter(m, "charset", v) & (v = "us-ascii"));
+  ASSERT(MIME.ParseType("text/plain; charset=\"us-ascii\"", copy, at) = MIME.Ok);
+  ASSERT(MIME.FormatType(m) = MIME.FormatType(copy));
+  (* Values keep their case, spaces, separators and escaped characters. *)
+  ASSERT(MIME.ParseType(" a/b ;; X = \"p;q \\\"Z\\\" \\\\ \\n\t\" ; y=\"\"; ", m, at) = MIME.Ok);
+  ASSERT(MIME.Parameter(m, "x", v)); ASSERT(v = "p;q \"Z\" \\ n\t");
+  ASSERT(MIME.Parameter(m, "Y", v) & (v = "") & (MIME.ParameterCount(m) = 2));
+  ASSERT(MIME.ParameterAt(m, 0, n, v) & (n = "x"));
+  ASSERT(~MIME.ParameterAt(m, 2, n, v) & ~MIME.ParameterAt(m, -1, n, v) & (n = "x"));
+  ASSERT(MIME.FormatType(m) = "a/b; x=\"p;q \\\"Z\\\" \\\\ n\t\"; y=\"\"");
+  ASSERT(MIME.ParseType(MIME.FormatType(m), copy, at) = MIME.Ok);
+  ASSERT(MIME.FormatType(copy) = MIME.FormatType(m));
+  (* A copy is independent. *)
+  copy := m; ASSERT(MIME.SetParameter(copy, "X", "é{") = MIME.Ok);
+  ASSERT(MIME.FormatType(copy) = "a/b; x=\"é{\"; y=\"\"");
+  ASSERT(MIME.Parameter(m, "x", v) & (v # "é{"));
+  ASSERT(MIME.SetParameter(copy, "z", "1") = MIME.Ok); ASSERT(MIME.ParameterCount(copy) = 3);
+  ASSERT(MIME.SetParameter(copy, "z", "a\r\nX: y") = MIME.Syntax);
+  ASSERT(MIME.SetParameter(copy, "z", "\0") = MIME.Syntax);
+  ASSERT(MIME.SetParameter(copy, "z\r", "1") = MIME.Syntax);
+  ASSERT(MIME.SetParameter(copy, "", "1") = MIME.Syntax);
+  ASSERT(MIME.Parameter(copy, "z", v) & (v = "1"));
+  ASSERT(MIME.ParseType("a/b; x=a*b'c%d", m, at) = MIME.Ok); ASSERT(MIME.Parameter(m, "x", v) & (v = "a*b'c%d"));
+  (* Comments may nest and hold separators. *)
+  ASSERT(MIME.ParseType("(a (b;\\)) c)a/b(;x=1);(y)q(z)=(w)1", m, at) = MIME.Ok);
+  ASSERT(MIME.FormatType(m) = "a/b; q=1");
+
+  ASSERT(Refused("", MIME.Syntax, 0)); ASSERT(Refused("text", MIME.Syntax, 4));
+  ASSERT(Refused("text/", MIME.Syntax, 5)); ASSERT(Refused("/plain", MIME.Syntax, 0));
+  ASSERT(Refused("text/plain charset=x", MIME.Syntax, 11));
+  ASSERT(Refused("text/plain; charset", MIME.Syntax, 19));
+  ASSERT(Refused("text/plain; charset=", MIME.Syntax, 20));
+  ASSERT(Refused("text/plain; =x", MIME.Syntax, 12));
+  ASSERT(Refused("a/b; x=\"open", MIME.Syntax, 7));
+  ASSERT(Refused("a/b; x=\"\\", MIME.Syntax, 8));
+  ASSERT(Refused("a/b; x=\"\\\"", MIME.Syntax, 7));
+  ASSERT(Refused("a/b; x=\"y\"z", MIME.Syntax, 10));
+  ASSERT(Refused("a/b; x=y\r\nz: 1", MIME.Syntax, 8));
+  ASSERT(Refused("a/b; x=\"y\n\"", MIME.Syntax, 9)); ASSERT(Refused("a/b; x=\"\\\n\"", MIME.Syntax, 9));
+  ASSERT(Refused("a/b; x=\"\0\"", MIME.Syntax, 8)); ASSERT(Refused("a/b (open", MIME.Syntax, 4));
+  ASSERT(Refused("a/b (\r)", MIME.Syntax, 5)); ASSERT(Refused("é/b", MIME.Syntax, 0));
+  ASSERT(Refused("multipart/mixed; boundary=a; Boundary=a", MIME.Duplicate, 29));
+
+  (* RFC 2231, 4 and 4.1: the examples, continued and encoded. *)
+  ASSERT(MIME.ParseType("application/x-stuff; title*0*=us-ascii'en'This%20is%20even%20more%20; title*1*=%2A%2A%2Afun%2A%2A%2A%20; title*2=\"isn't it!\"", m, at) = MIME.Ok);
+  v := "kept"; ASSERT((MIME.ExtendedParameter(m, "TITLE", v) = MIME.Ok) & (v = "This is even more ***fun*** isn't it!"));
+  ASSERT((MIME.ExtendedParameter(m, "name", v) = MIME.Missing) & ~MIME.Parameter(m, "title", v) & (LEN(v) = 37));
+  ASSERT(MIME.ParseType("a/b; x*=big5''a; y*='%'", m, at) = MIME.Ok);
+  ASSERT((MIME.ExtendedParameter(m, "x", v) = MIME.Unsupported) & (MIME.ExtendedParameter(m, "y", v) = MIME.Unsupported) & (LEN(v) = 37));
+
+  (* Limits, on both sides. *)
+  long := "a/b";
+  FOR i := 1 TO MIME.MaxParameters DO long := long + ";p" + Text.FromInt(i) + "=1" END;
+  ASSERT(MIME.ParseType(long, m, at) = MIME.Ok); ASSERT(MIME.ParameterCount(m) = MIME.MaxParameters);
+  ASSERT(MIME.SetParameter(m, "p1", "2") = MIME.Ok); ASSERT(MIME.SetParameter(m, "more", "2") = MIME.TooLarge);
+  ASSERT(MIME.ParameterCount(m) = MIME.MaxParameters);
+  ASSERT(Refused(long + ";z=1", MIME.TooLarge, LEN(long) + 1));
+  ASSERT(Text.Repeat("x", MIME.MaxText - 4, long));
+  ASSERT(MIME.ParseType("a/b;" + long, m, at) = MIME.Syntax);
+  ASSERT(MIME.ParseType("a/b" + long + "x", m, at) = MIME.Ok);
+  ASSERT(Refused("a/b" + long + "xx", MIME.TooLarge, MIME.MaxText))
+END Types;
+
+(* ---- Content-Disposition ---- *)
+
+PROCEDURE NoDisposition(text: STRING; status, position: INTEGER): BOOLEAN;
+VAR d: MIME.Disposition; got: INTEGER;
+BEGIN
+  d.kind := "k"; d.name := "n"; d.filename := "f";
+  got := MIME.ParseDisposition(text, d, at)
+RETURN (got = status) & (at = position) & (d.kind = "k") & (d.name = "n") & (d.filename = "f") & ~d.isFile
+END NoDisposition;
+
+PROCEDURE FileNamed(text, filename: STRING): BOOLEAN;
+VAR d: MIME.Disposition; status: INTEGER;
+BEGIN
+  status := MIME.ParseDisposition(text, d, at)
+RETURN (status = MIME.Ok) & (at = -1) & d.isFile & (d.filename = filename)
+END FileNamed;
+
+PROCEDURE Dispositions;
+VAR d, e: MIME.Disposition; s: STRING;
+BEGIN
+  ASSERT(MIME.ParseDisposition("Form-Data; NAME=\"a b\"; filename=\"\"", d, at) = MIME.Ok);
+  ASSERT((d.kind = "form-data") & (d.name = "a b") & d.isFile & (d.filename = ""));
+  ASSERT(MIME.ParseDisposition("form-data; name=x", d, at) = MIME.Ok);
+  ASSERT((d.name = "x") & ~d.isFile);
+  ASSERT(MIME.ParseDisposition("inline", d, at) = MIME.Ok); ASSERT((d.kind = "inline") & (d.name = "") & ~d.isFile);
+  ASSERT(FileNamed("form-data; name=x; filename=\"né\\\"\\\\;.txt\"", "né\"\\;.txt"));
+  (* RFC 2183, 2. *)
+  ASSERT(FileNamed("attachment; filename=genome.jpeg;\t modification-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"", "genome.jpeg"));
+  (* RFC 6266, 5: the extended form wins, and the euro sign is its UTF-8. *)
+  ASSERT(FileNamed("attachment; filename=\"EURO rates\"; filename*=utf-8''%e2%82%ac%20rates", "€ rates"));
+  ASSERT(FileNamed("attachment; filename*0=\"a b\"; filename*1=\"c.txt\"", "a bc.txt"));
+  ASSERT(FileNamed("attachment; filename*1*=%AC.txt; filename*0*=UTF-8'en'%E2%82", "€.txt"));
+  ASSERT(FileNamed("attachment; filename*0*=''a%41; filename*1=\"%41\"", "aA%41") = FALSE);
+  ASSERT(FileNamed("attachment; filename*0*=us-ascii''a%41; filename*1=\"%41\"", "aA%41"));
+  ASSERT(FileNamed("attachment; filename=x; filename*=koi8-r''%C1", "x"));
+  ASSERT(NoDisposition("attachment; filename*=koi8-r''%C1", MIME.Unsupported, 12));
+  ASSERT(NoDisposition("attachment; filename*=utf-8''%C", MIME.Syntax, 12));
+  ASSERT(NoDisposition("attachment; filename*=utf-8''%C1", MIME.Syntax, 12));
+  ASSERT(NoDisposition("attachment; filename*=utf-8''%0D%0AX", MIME.Syntax, 12));
+  ASSERT(NoDisposition("attachment; filename*=plain", MIME.Syntax, 12));
+  (* Characters that stand for the bytes of an é, but were not escaped. *)
+  ASSERT(NoDisposition("attachment; filename*=\"utf-8''\u{c3}\u{a9}\"", MIME.Syntax, 12));
+  ASSERT(NoDisposition("attachment; filename*=utf-8'plain", MIME.Syntax, 12));
+  ASSERT(NoDisposition("form-data; name=a; filename=x; filename*=utf-8''y", MIME.Unsupported, 31));
+  ASSERT(NoDisposition("form-data; name=a; name*=utf-8''y", MIME.Unsupported, 19));
+  ASSERT(NoDisposition("form-data; filename=x", MIME.Missing, 21));
+  ASSERT(NoDisposition("form-data; name=a; name=b", MIME.Duplicate, 19));
+  ASSERT(NoDisposition("", MIME.Syntax, 0)); ASSERT(NoDisposition("; name=a", MIME.Syntax, 0));
+  ASSERT(NoDisposition("form-data name=a", MIME.Syntax, 10));
+
+  d.kind := "Form-Data"; d.name := "a\"\\é"; d.filename := ""; d.isFile := TRUE; s := "kept";
+  ASSERT(MIME.FormatDisposition(d, s) = MIME.Ok);
+  ASSERT(s = "form-data; name=\"a\\\"\\\\é\"; filename=\"\"");
+  ASSERT(MIME.ParseDisposition(s, e, at) = MIME.Ok); ASSERT((e.name = d.name) & e.isFile);
+  d.kind := "attachment"; d.name := ""; d.filename := "€ rates";
+  ASSERT(MIME.FormatDisposition(d, s) = MIME.Ok); ASSERT(s = "attachment; filename*=UTF-8''%E2%82%AC%20rates");
+  ASSERT(FileNamed(s, "€ rates"));
+  s := "kept"; d.filename := "a\r\nSet-Cookie: x";
+  ASSERT((MIME.FormatDisposition(d, s) = MIME.Syntax) & (s = "kept"));
+  d.filename := "a"; d.name := "\0"; ASSERT(MIME.FormatDisposition(d, s) = MIME.Syntax);
+  d.name := ""; d.kind := ""; ASSERT(MIME.FormatDisposition(d, s) = MIME.Syntax);
+  d.kind := "a b"; ASSERT((MIME.FormatDisposition(d, s) = MIME.Syntax) & (s = "kept"))
+END Dispositions;
+
+PROCEDURE Safe(name, wanted: STRING): BOOLEAN;
+VAR s: STRING;
+RETURN (MIME.SafeFileName(name, s) = MIME.Ok) & (s = wanted)
+END Safe;
+
+PROCEDURE NotSafe(name: STRING): BOOLEAN;
+VAR s: STRING; status: INTEGER;
+BEGIN s := "kept"; status := MIME.SafeFileName(name, s)
+RETURN (status = MIME.Unsafe) & (s = "kept")
+END NotSafe;
+
+PROCEDURE FileNames;
+VAR long: STRING;
+BEGIN
+  ASSERT(Safe("a.txt", "a.txt")); ASSERT(Safe("../../etc/passwd", "passwd"));
+  ASSERT(Safe("C:\\dir\\my file.doc", "my file.doc")); ASSERT(Safe("a/b\\c", "c"));
+  ASSERT(Safe("né 日本.txt", "né 日本.txt")); ASSERT(Safe("console.txt", "console.txt")); ASSERT(Safe("com10", "com10"));
+  ASSERT(NotSafe("")); ASSERT(NotSafe(".")); ASSERT(NotSafe("..")); ASSERT(NotSafe("a/..")); ASSERT(NotSafe("a/"));
+  ASSERT(NotSafe("a\\")); ASSERT(NotSafe(".bashrc")); ASSERT(NotSafe("a.")); ASSERT(NotSafe("a ")); ASSERT(NotSafe(" a"));
+  ASSERT(NotSafe("a\0b")); ASSERT(NotSafe("a\nb")); ASSERT(NotSafe("a:b")); ASSERT(NotSafe("a|b")); ASSERT(NotSafe("a*"));
+  ASSERT(NotSafe("a\u{7f}")); ASSERT(NotSafe("a\u{85}")); ASSERT(NotSafe("gpj\u{202e}exe.txt")); ASSERT(NotSafe("a\u{200b}b"));
+  ASSERT(NotSafe("CON")); ASSERT(NotSafe("nul.txt")); ASSERT(NotSafe("Com1.x")); ASSERT(NotSafe("lpt\u{b9}")); ASSERT(NotSafe("aux .c"));
+  ASSERT(Text.Repeat("a", 255, long)); ASSERT(Safe("x/" + long, long)); ASSERT(NotSafe(long + "a"));
+  ASSERT(Text.Repeat("é", 127, long)); ASSERT(Safe(long, long)); ASSERT(NotSafe(long + "é"))
+END FileNames;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Get(VAR r: Multipart.Reader; wanted: STRING): BOOLEAN;
+VAR p: Multipart.Part; status: INTEGER;
+BEGIN status := Multipart.Next(r, p)
+RETURN (status = MIME.Ok) & (p.content = B(wanted))
+END Get;
+
+(* The body stops with this status at this offset, after `whole` good parts, and keeps
+   saying so. The part variable is not touched by the failure. *)
+PROCEDURE Stops(contentType, body: STRING; whole, status, position: INTEGER): BOOLEAN;
+VAR r: Multipart.Reader; p: Multipart.Part; got, n: INTEGER; last: BYTES;
+BEGIN
+  ASSERT(Multipart.Open(r, contentType, B(body)) = MIME.Ok); ASSERT(Multipart.ErrorAt(r) = -1);
+  n := 0; got := Multipart.Next(r, p);
+  WHILE got = MIME.Ok DO INC(n); last := p.content; got := Multipart.Next(r, p) END;
+  ASSERT(p.content = last);
+  ASSERT((Multipart.Next(r, p) = got) & (p.content = last))
+RETURN (got = status) & (n = whole) & (Multipart.ErrorAt(r) = position)
+END Stops;
+
+PROCEDURE Mixed(body: STRING; whole, status, position: INTEGER): BOOLEAN;
+RETURN Stops("multipart/mixed; boundary=b", body, whole, status, position)
+END Mixed;
+
+PROCEDURE Reading;
+VAR r: Multipart.Reader; p, q: Multipart.Part; m: MIME.Media; d: MIME.Disposition;
+    v, n, body: STRING; data: BYTES; limits: Multipart.Limits;
+BEGIN
+  ASSERT(Multipart.Next(r, p) = MIME.InvalidState); ASSERT(Multipart.ErrorAt(r) = -1);
+  Multipart.Defaults(limits); ASSERT(Multipart.Limit(r, limits) = MIME.InvalidState);
+  ASSERT(Multipart.Open(r, "text/plain; boundary=a", B("")) = MIME.NotMultipart);
+  ASSERT(Multipart.Open(r, "multipart/mixed", B("")) = MIME.BadBoundary);
+  ASSERT(Multipart.Open(r, "multipart/mixed; boundary=\"a \"", B("")) = MIME.BadBoundary);
+  ASSERT(Multipart.Open(r, "multipart/mixed; boundary=\"é\"", B("")) = MIME.BadBoundary);
+  ASSERT(Multipart.Open(r, "multipart", B("")) = MIME.Syntax);
+  (* One spelling of the boundary, and only the plain one in a form. *)
+  ASSERT(Multipart.Open(r, "multipart/mixed; boundary=b; boundary*=utf-8''b", B("")) = MIME.BadBoundary);
+  ASSERT(Multipart.Open(r, "multipart/form-data; boundary*=utf-8''b", B("")) = MIME.BadBoundary);
+  ASSERT(Multipart.Next(r, p) = MIME.InvalidState);
+
+  (* RFC 2046, 5.1.1, the example of a multipart message. *)
+  body := "This is the preamble.  It is to be ignored, though it\r\nis a handy place for composition agents to include an\r\nexplanatory note to non-MIME conformant readers.\r\n\r\n--simple boundary\r\n\r\nThis is implicitly typed plain US-ASCII text.\r\nIt does NOT end with a linebreak.\r\n--simple boundary\r\nContent-type: text/plain; charset=us-ascii\r\n\r\nThis is explicitly typed plain US-ASCII text.\r\nIt DOES end with a linebreak.\r\n\r\n--simple boundary--\r\n\r\nThis is the epilogue.  It is also to be ignored.\r\n";
+  ASSERT(Multipart.Open(r, "multipart/mixed; boundary=\"simple boundary\"", B(body)) = MIME.Ok);
+  ASSERT(Multipart.Next(r, p) = MIME.Ok);
+  ASSERT(p.content = B("This is implicitly typed plain US-ASCII text.\r\nIt does NOT end with a linebreak."));
+  ASSERT((Multipart.HeaderCount(p) = 0) & ~Multipart.Header(p, "Content-Type", v));
+  ASSERT(Multipart.ContentType(p, m) = MIME.Ok); ASSERT(MIME.FormatType(m) = "text/plain; charset=us-ascii");
+  ASSERT(Multipart.Next(r, p) = MIME.Ok);
+  ASSERT(p.content = B("This is explicitly typed plain US-ASCII text.\r\nIt DOES end with a linebreak.\r\n"));
+  ASSERT(Multipart.Header(p, "CONTENT-TYPE", v) & (v = "text/plain; charset=us-ascii"));
+  ASSERT((Multipart.Next(r, q) = MIME.Done) & (Multipart.Next(r, q) = MIME.Done) & (Multipart.ErrorAt(r) = -1));
+
+  (* RFC 7578, 4.3 shape, with a nested multipart that stays an ordinary part. *)
+  body := "--AaB03x\r\nContent-Disposition: form-data; name=\"field1\"\r\n\r\nJoe Blow\r\n--AaB03x\r\nContent-Disposition: form-data; name=\"pics\"\r\nContent-Type: multipart/mixed; boundary=BbC04y\r\n\r\n--BbC04y\r\nContent-Disposition: file; filename=\"file1.txt\"\r\nX-Fold: one\r\n\ttwo\r\n three \r\n\r\nfirst\r\n--BbC04y\r\n\r\n\r\n--BbC04y--\r\n--AaB03x--";
+  ASSERT(Multipart.Open(r, "multipart/form-data; boundary=AaB03x", B(body)) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Name(p) = "field1") & ~Multipart.IsFile(p));
+  ASSERT((Multipart.AsText(p, v) = MIME.Ok) & (v = "Joe Blow"));
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Name(p) = "pics"));
+  ASSERT(Multipart.Next(r, q) = MIME.Done);
+  ASSERT(Multipart.ContentType(p, m) = MIME.Ok);
+  ASSERT(Multipart.Open(r, MIME.FormatType(m), p.content) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & Multipart.IsFile(p) & (Multipart.FileName(p) = "file1.txt"));
+  ASSERT((p.content = B("first")) & (Multipart.HeaderCount(p) = 2));
+  ASSERT(Multipart.HeaderAt(p, 1, n, v) & (n = "X-Fold")); ASSERT(v = "one\ttwo three");
+  ASSERT(~Multipart.HeaderAt(p, 2, n, v) & ~Multipart.HeaderAt(p, -1, n, v));
+  ASSERT((Multipart.Disposition(p, d) = MIME.Ok) & (d.kind = "file"));
+  ASSERT(Get(r, "")); ASSERT(Multipart.Next(r, q) = MIME.Done);
+
+  (* Lines that only resemble a delimiter are content. *)
+  ASSERT(Multipart.OpenBoundary(r, "AaB03x", B("--AaB03xX\r\n--AaB03x \t \r\n\r\n--AaB03x\0--AaB03xX\r\n--AaB03x-\r\n--AaB03x--X\r\n--AaB03x \r\r\n\r\n--AaB03x\n\r\n\r\n--AaB03x\r\n\r\n\r\n--AaB03x--")) = MIME.Ok);
+  ASSERT(Get(r, "--AaB03x\0--AaB03xX\r\n--AaB03x-\r\n--AaB03x--X\r\n--AaB03x \r\r\n\r\n--AaB03x\n\r\n"));
+  ASSERT(Get(r, "")); ASSERT(Multipart.Next(r, p) = MIME.Done);
+  (* The blank line's own CRLF may begin the next delimiter. A form may have no parts. *)
+  ASSERT(Mixed("--b\r\n\r\n--b\r\nA: 1\r\n\r\n--b--", 2, MIME.Done, -1));
+  ASSERT(Stops("multipart/form-data; boundary=b", "--b--\r\n", 0, MIME.Done, -1));
+  ASSERT(Mixed("--b\r\n\r\nx\r\n--b-- \t", 1, MIME.Done, -1));
+  ASSERT(Stops("multipart/mixed; boundary*0=a; boundary*1=b", "--ab--", 0, MIME.Done, -1));
+
+  ASSERT(Mixed("", 0, MIME.Truncated, 0)); ASSERT(Mixed("--b", 0, MIME.Truncated, 3));
+  ASSERT(Mixed("--b\r\n\r\nx", 0, MIME.Truncated, 8)); ASSERT(Mixed("--b\r\nA: 1", 0, MIME.Truncated, 9));
+  ASSERT(Mixed("--b\r\n\r\nx\r\n--b", 0, MIME.Truncated, 13));
+  ASSERT(Mixed("--b\r\n\r\nx\r\n--b-", 0, MIME.Truncated, 14));
+  ASSERT(Mixed("--b\r\n\r\nx\r\n--b--\r", 0, MIME.Truncated, 16));
+  ASSERT(Mixed("--b\r\n\r\nx\r\n--b\r\n", 1, MIME.Truncated, 15));
+  ASSERT(Mixed("--b\n\nx\n--b--\n", 0, MIME.Truncated, 13));
+  ASSERT(Mixed("--b\r\nA 1\r\n\r\n", 0, MIME.Syntax, 6)); ASSERT(Mixed("--b\r\n: 1\r\n\r\n", 0, MIME.Syntax, 5));
+  ASSERT(Mixed("--b\r\nA : 1\r\n\r\n", 0, MIME.Syntax, 6)); ASSERT(Mixed("--b\r\n A: 1\r\n\r\n", 0, MIME.Syntax, 5));
+  ASSERT(Mixed("--b\r\nA: 1\nB: 2\r\n\r\n", 0, MIME.Syntax, 9)); ASSERT(Mixed("--b\r\nA: 1\rB\r\n\r\n", 0, MIME.Syntax, 9));
+  ASSERT(Mixed("--b\r\nA: \0\r\n\r\n", 0, MIME.Syntax, 8)); ASSERT(Mixed("--b\r\nA: 1\r\n--b--", 0, MIME.Truncated, 16));
+  ASSERT(Mixed("--b\r\nA: 1\r\n--b--\r\n", 0, MIME.Syntax, 11));
+  ASSERT(Mixed("--b\r\nA: 1\r\ncontent-type: a/b\r\nContent-Type: a/b\r\n\r\n", 0, MIME.Duplicate, 30));
+  ASSERT(Mixed("--b\r\nContent-Disposition: a\r\nX: 1\r\nX: 1\r\nContent-Disposition: b\r\n\r\n", 0, MIME.Duplicate, 41));
+  ASSERT(Mixed("--b\r\nContent-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: 7bit\r\n\r\n", 0, MIME.Duplicate, 38));
+  (* A boundary with a colon must not make a delimiter look like a header. *)
+  ASSERT(Stops("multipart/mixed; boundary=\"a:b\"", "--a:b\r\nX: 1\r\n--a:b--\r\n\r\n", 0, MIME.Syntax, 13));
+
+  (* In a form every part must name its field. Elsewhere a bad disposition is only reported. *)
+  ASSERT(Stops("multipart/form-data; boundary=b", "--b\r\n\r\nx\r\n--b--", 0, MIME.Missing, 5));
+  ASSERT(Stops("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: attachment; name=x\r\n\r\n\r\n--b--", 0, MIME.Syntax, 5));
+  ASSERT(Stops("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data\r\n\r\n\r\n--b--", 0, MIME.Missing, 5));
+  ASSERT(Multipart.OpenBoundary(r, "b", B("--b\r\nContent-Disposition: form-data; name=\"\r\n\r\nx\r\n--b\r\n\r\ny\r\n--b--")) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Disposition(p, d) = MIME.Syntax) & (d.kind = "file"));
+  ASSERT((Multipart.Name(p) = "") & ~Multipart.IsFile(p));
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.Disposition(p, d) = MIME.Missing));
+  ASSERT(Multipart.Disposition(q, d) = MIME.Missing);
+
+  (* Headers that are not UTF-8 cannot be returned as text. *)
+  data := B("--b\r\nA: "); ASSERT(Multipart.OpenBoundary(r, "b", data + Latin(233) + B("\r\n\r\n\r\n--b--")) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Syntax) & (Multipart.ErrorAt(r) = 5));
+
+  (* RFC 2046, 5.1.5: parts of a digest default to messages. *)
+  ASSERT(Multipart.Open(r, "multipart/digest; boundary=b", B("--b\r\n\r\nx\r\n--b--")) = MIME.Ok);
+  ASSERT((Multipart.Next(r, p) = MIME.Ok) & (Multipart.ContentType(p, m) = MIME.Ok) & MIME.Is(m, "message/rfc822"))
+END Reading;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Types; Dispositions; FileNames; Reading; Senders.Run; Growth.Run
+RETURN 0
+END main;
+END Main.
